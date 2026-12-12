@@ -47,7 +47,7 @@ only after all their steps are green.
 - [x] Add `Blank::serve_rt()` without changing `serve()`.
 - [x] Add a kqueue reactor backend for macOS and BSD targets behind the reactor trait.
 - [x] Add a Windows IOCP reactor backend behind the reactor trait.
-- [ ] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
+- [x] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
   in-flight requests; run Miri on feasible non-syscall code.
 - [ ] Update README to describe the implemented runtime accurately.
 
@@ -215,3 +215,7 @@ only after all their steps are green.
   the shared reactor trait, and supports explicit wakeups and timer events. IOCP
   requires overlapped operations; a Windows socket driver and `serve_rt` integration
   remain outstanding, so Windows `serve_rt` is not yet available.
+- Runtime lifecycle coverage includes 1,024 concurrent TCP connections, external task
+  wakeups, cancellation of pending work and in-flight async requests on executor
+  shutdown, and timer behavior. Miri passes for the timer-wheel and synchronization
+  primitive tests; syscall and network paths are not run under Miri.

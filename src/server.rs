@@ -5079,8 +5079,17 @@ mod runtime_server_tests {
     use crate::runtime::executor::{TaskJoinError, TaskJoinHandle};
     use std::future::Future;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::task::{Context, Poll, Wake, Waker};
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     struct NotifyWake(mpsc::Sender<()>);
 
@@ -5147,6 +5156,62 @@ mod runtime_server_tests {
             assert!(response.contains(expected));
             assert_eq!(wait_join(task), Ok(()));
         }
+    }
+
+    #[test]
+    fn executor_shutdown_cancels_an_in_flight_async_request() {
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, started_receiver) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handler_dropped = Arc::clone(&dropped);
+        let mut app = Blank::new();
+        app.route_method_async("/pending", "GET", move |_, _| {
+            let started = started.clone();
+            let dropped = Arc::clone(&handler_dropped);
+            async move {
+                let _drop_flag = DropFlag(dropped);
+                started.send(()).unwrap();
+                std::future::pending::<BlankRes>().await
+            }
+        });
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            client,
+            "GET /pending HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("async route should begin before executor shutdown");
+        drop(executor);
+
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(wait_join(task), Err(TaskJoinError));
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.is_empty(),
+            "cancelled request must not write a response"
+        );
     }
 }
 

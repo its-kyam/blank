@@ -552,6 +552,32 @@ mod tests {
     }
 
     #[test]
+    fn tcp_listener_accepts_one_thousand_concurrent_connections() {
+        const CONNECTION_COUNT: usize = 1_024;
+
+        let executor = Executor::new(4).unwrap();
+        let mut listener = executor.tcp_listener("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = executor.spawn(async move {
+            let mut accepted = Vec::with_capacity(CONNECTION_COUNT);
+            for _ in 0..CONNECTION_COUNT {
+                accepted.push(listener.accept().await?.0);
+            }
+            Ok::<_, io::Error>(accepted.len())
+        });
+
+        let clients = (0..CONNECTION_COUNT)
+            .map(|_| StdTcpStream::connect(address).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            wait_join(server).unwrap().unwrap(),
+            CONNECTION_COUNT,
+            "all open client connections should be accepted"
+        );
+        drop(clients);
+    }
+
+    #[test]
     fn tcp_connect_completes_through_reactor_readiness() {
         let executor = Executor::new(2).unwrap();
         let listener = executor.tcp_listener("127.0.0.1:0").unwrap();

@@ -571,6 +571,11 @@ mod tests {
         completed: mpsc::Sender<()>,
     }
 
+    struct PendingDrop {
+        started: Option<mpsc::Sender<()>>,
+        dropped: Arc<AtomicBool>,
+    }
+
     impl Future for WakeDuringPoll {
         type Output = ();
 
@@ -582,6 +587,23 @@ mod tests {
                 self.completed.send(()).unwrap();
                 Poll::Ready(())
             }
+        }
+    }
+
+    impl Future for PendingDrop {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+            if let Some(started) = self.started.take() {
+                started.send(()).unwrap();
+            }
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingDrop {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
         }
     }
 
@@ -597,6 +619,33 @@ mod tests {
 
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn external_wake_reschedules_a_pending_task() {
+        let executor = Executor::new(1).unwrap();
+        let (waker_sender, waker_receiver) = mpsc::channel();
+        let (completed, receiver) = mpsc::channel();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let task_polls = Arc::clone(&polls);
+        let join = executor.spawn(async move {
+            std::future::poll_fn(|context| {
+                if task_polls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    waker_sender.send(context.waker().clone()).unwrap();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            completed.send(()).unwrap();
+        });
+
+        let task_waker = waker_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        task_waker.wake();
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert_eq!(wait_join(join), Ok(()));
     }
 
     #[test]
@@ -705,17 +754,19 @@ mod tests {
     #[test]
     fn join_handle_reports_executor_shutdown() {
         let executor = Executor::new(1).unwrap();
-        let join = executor.spawn(std::future::pending::<()>());
+        let (started, started_receiver) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let join = executor.spawn(PendingDrop {
+            started: Some(started),
+            dropped: Arc::clone(&dropped),
+        });
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
         drop(executor);
+        assert!(dropped.load(Ordering::SeqCst));
 
-        let (wake_sender, _wake_receiver) = mpsc::channel();
-        let waker = Waker::from(Arc::new(ChannelWake(wake_sender)));
-        let mut context = Context::from_waker(&waker);
-        let mut join = std::pin::pin!(join);
-        assert!(matches!(
-            join.as_mut().poll(&mut context),
-            Poll::Ready(Err(TaskJoinError))
-        ));
+        assert_eq!(wait_join(join), Err(TaskJoinError));
     }
 
     struct ChannelWake(mpsc::Sender<()>);
