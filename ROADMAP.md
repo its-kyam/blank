@@ -46,7 +46,7 @@ only after all their steps are green.
   executor and document blocking-work guidance.
 - [x] Add `Blank::serve_rt()` without changing `serve()`.
 - [x] Add a kqueue reactor backend for macOS and BSD targets behind the reactor trait.
-- [ ] Add a Windows IOCP reactor backend behind the reactor trait.
+- [x] Add a Windows IOCP reactor backend behind the reactor trait.
 - [ ] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
   in-flight requests; run Miri on feasible non-syscall code.
 - [ ] Update README to describe the implemented runtime accurately.
@@ -180,9 +180,10 @@ only after all their steps are green.
 - Middleware before hooks run global-to-group and short-circuit when returning `true`;
   after hooks run group-to-global. Route-group scopes use segment-boundary prefix
   matching, and hooks apply to matching 404/405 requests as well as registered routes.
-- The runtime reactor is currently internal: Linux uses edge-triggered epoll and a
-  1 ms/256-slot timer wheel; other platforms compile with an unsupported-backend
-  factory until their backends land in the later platform step.
+- The runtime reactor is currently internal: Linux uses edge-triggered epoll,
+  macOS/BSD use kqueue, and Windows has an IOCP completion-port backend; all share a
+  1 ms/256-slot timer wheel. The non-Linux socket driver and `serve_rt` integration
+  remain incomplete.
 - The executor uses per-worker LIFO queues, FIFO stealing from other workers,
   thread-safe task wakers backed by `Arc`, and a configurable worker count. It remains
   internal until the runtime APIs and server mode are connected.
@@ -203,10 +204,14 @@ only after all their steps are green.
   the router's existing precedence and HEAD behavior. Async routes return 501 through
   the legacy blocking server and execute on `serve_rt`.
 - `serve_rt` blocks the caller in an accept future, dispatches bounded per-connection
-  tasks to the executor, and retains the legacy `serve` behavior unchanged. The current
-  implementation is Linux-only; other targets return a named unsupported-runtime code
-  until their reactor backends are implemented.
+  tasks to the executor, and retains the legacy `serve` behavior unchanged. It is
+  currently Linux-only; other targets return a named unsupported-runtime code until
+  platform-specific socket drivers are integrated.
 - The kqueue backend uses `EV_CLEAR` filters for edge-triggered readiness, aggregates
   read/write events, and shares the timer-wheel implementation with epoll. It is
   compile-checked for macOS; the socket driver and `serve_rt` remain Linux-only until
   platform-specific wake integration is complete.
+- The IOCP backend associates handles with a completion port, reports completions via
+  the shared reactor trait, and supports explicit wakeups and timer events. IOCP
+  requires overlapped operations; a Windows socket driver and `serve_rt` integration
+  remain outstanding, so Windows `serve_rt` is not yet available.
