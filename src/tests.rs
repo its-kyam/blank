@@ -1071,6 +1071,33 @@ macro_rules! server_tests {
             assert_eq!(stream.next_chunk(), None);
         }
 
+        #[test]
+        fn blank_response_sse_encoding_tests() {
+            let mut response = BlankRes::new();
+            response.sse(["first\r\nsecond".to_string(), "third\r".to_string()]);
+
+            assert_eq!(
+                response.response_content_type(),
+                "text/event-stream; charset=utf-8"
+            );
+            assert_eq!(
+                response.headers.get("cache-control").unwrap(),
+                &["no-cache".to_string()]
+            );
+            let BlankBody::Stream(stream) = &response.body else {
+                panic!("SSE response should use the streaming body");
+            };
+            assert_eq!(
+                stream.next_chunk(),
+                Some(b"data: first\r\ndata: second\r\n\r\n".to_vec())
+            );
+            assert_eq!(
+                stream.next_chunk(),
+                Some(b"data: third\r\ndata: \r\n\r\n".to_vec())
+            );
+            assert_eq!(stream.next_chunk(), None);
+        }
+
         // Tests whether every HTTP status builder and status code is available.
         #[test]
         fn blank_response_statuses_test() {
@@ -1394,6 +1421,28 @@ macro_rules! server_tests {
             let headers = std::str::from_utf8(&head_response[..header_end]).unwrap();
             assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
             assert!(head_response.ends_with(b"\r\n\r\n"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_sse_helper_sends_event_stream_headers_and_frames() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).get("/events", |_, response| {
+                response.sse(["one".to_string(), "two".to_string()]);
+            });
+            let handle = server.serve_async().unwrap();
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            assert!(headers.contains("Content-Type: text/event-stream; charset=utf-8\r\n"));
+            assert!(headers.contains("cache-control: no-cache"));
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(response.ends_with(
+                b"d\r\ndata: one\r\n\r\n\r\nd\r\ndata: two\r\n\r\n\r\n0\r\n\r\n"
+            ));
             handle.async_stop().unwrap();
         }
 

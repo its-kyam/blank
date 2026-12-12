@@ -1407,6 +1407,18 @@ impl PartialEq for StreamBody {
 
 impl Eq for StreamBody {}
 
+fn encode_sse_event(data: String) -> Vec<u8> {
+    let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+    let mut event = Vec::with_capacity(normalized.len() + 16);
+    for line in normalized.split('\n') {
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(line.as_bytes());
+        event.extend_from_slice(b"\r\n");
+    }
+    event.extend_from_slice(b"\r\n");
+    event
+}
+
 impl BlankBody {
     /// Returns the selected body as bytes for HTTP serialization.
     ///
@@ -1711,6 +1723,46 @@ impl BlankRes {
         ));
         self.content_type = None;
         self
+    }
+
+    /// Streams data-only Server-Sent Events.
+    ///
+    /// Each iterator item becomes one SSE event with a `data:` field. Newline
+    /// characters inside an item produce additional `data:` lines, and CRLF/CR line
+    /// endings are normalized. The response uses `text/event-stream; charset=utf-8`,
+    /// sets `Cache-Control: no-cache`, and is sent with chunked transfer encoding.
+    /// Use [`BlankRes::stream`] when each iterator item should be an opaque HTTP chunk
+    /// rather than an SSE event.
+    ///
+    /// The iterator is consumed lazily as described by [`BlankRes::stream`]. Items
+    /// must be owned and thread-safe for the lifetime of the response.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::BlankRes;
+    ///
+    /// let mut response = BlankRes::new();
+    /// response.sse(["connected".to_string(), "ready".to_string()]);
+    /// assert_eq!(
+    ///     response.response_content_type(),
+    ///     "text/event-stream; charset=utf-8"
+    /// );
+    /// assert!(response.body().is_empty());
+    /// ```
+    pub fn sse<I, B>(&mut self, events: I) -> &mut Self
+    where
+        I: IntoIterator<Item = B>,
+        I::IntoIter: Send + 'static,
+        B: Into<String> + Send + 'static,
+    {
+        self.stream(
+            events
+                .into_iter()
+                .map(|event| encode_sse_event(event.into())),
+        );
+        self.content_type("text/event-stream; charset=utf-8")
+            .set_header("Cache-Control", "no-cache")
     }
 
     /// Replaces the HTTP status line value used when the response is serialized.

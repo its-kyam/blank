@@ -58,7 +58,7 @@ only after all their steps are green.
   preserving public getter signatures.
 - [x] Decode chunked request bodies with framing and size validation.
 - [x] Add chunked streaming responses through `BlankRes::stream`.
-- [ ] Add Server-Sent Events.
+- [x] Add Server-Sent Events.
 - [ ] Add static file serving with MIME types, ETag, conditional requests, dates,
   ranges, and traversal protection.
 - [ ] Add gzip/deflate response compression behind a feature.
@@ -189,6 +189,9 @@ only after all their steps are green.
   item as one chunk after sending headers, avoiding whole-response buffering. Empty
   items are skipped; `HEAD` sends stream headers without consuming the iterator. Shared
   iterator state preserves `BlankRes` cloning, so clones advance the same stream.
+- `BlankRes::sse` is a data-only SSE convenience over the chunked stream API. Each
+  iterator item is one event, embedded CR/LF boundaries become multiple `data:` lines,
+  and responses set `text/event-stream; charset=utf-8` plus `Cache-Control: no-cache`.
 - Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
   request context; `BlankReq::state<T>()` returns `None` when absent or requested with
   a different concrete type.
