@@ -564,17 +564,91 @@ pub const HTTP_METHOD_GET: &str = "GET";
 /// protocol version, or request body.
 pub const HTTP_METHOD_POST: &str = "POST";
 
+/// The HTTP method token for the PUT method.
+///
+/// PUT is supported by Blank's request parser and can be registered with
+/// [`Blank::put`](crate::server::Blank::put).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_PUT;
+/// assert_eq!(HTTP_METHOD_PUT, "PUT");
+/// ```
+pub const HTTP_METHOD_PUT: &str = "PUT";
+
+/// The HTTP method token for the PATCH method.
+///
+/// PATCH is supported by Blank's request parser and can be registered with
+/// [`Blank::patch`](crate::server::Blank::patch).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_PATCH;
+/// assert_eq!(HTTP_METHOD_PATCH, "PATCH");
+/// ```
+pub const HTTP_METHOD_PATCH: &str = "PATCH";
+
+/// The HTTP method token for the DELETE method.
+///
+/// DELETE is supported by Blank's request parser and can be registered with
+/// [`Blank::delete`](crate::server::Blank::delete).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_DELETE;
+/// assert_eq!(HTTP_METHOD_DELETE, "DELETE");
+/// ```
+pub const HTTP_METHOD_DELETE: &str = "DELETE";
+
+/// The HTTP method token for the HEAD method.
+///
+/// HEAD is supported by Blank's request parser and can be registered with
+/// [`Blank::head`](crate::server::Blank::head). When no explicit HEAD route exists,
+/// a GET handler handles the request and its response body is omitted.
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_HEAD;
+/// assert_eq!(HTTP_METHOD_HEAD, "HEAD");
+/// ```
+pub const HTTP_METHOD_HEAD: &str = "HEAD";
+
+/// The HTTP method token for the OPTIONS method.
+///
+/// OPTIONS is supported by Blank's request parser and can be registered with
+/// [`Blank::options`](crate::server::Blank::options).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_OPTIONS;
+/// assert_eq!(HTTP_METHOD_OPTIONS, "OPTIONS");
+/// ```
+pub const HTTP_METHOD_OPTIONS: &str = "OPTIONS";
+
 /// The set of HTTP method tokens currently supported by Blank's request handling.
 ///
-/// The slice contains [`HTTP_METHOD_GET`] and [`HTTP_METHOD_POST`]. A method's presence in
-/// this list means that Blank currently recognizes it as a supported request method; it does
-/// not describe every method registered by the HTTP ecosystem. The broader registered-method
+/// It contains GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS. A method's presence in
+/// this list means that Blank recognizes it as a supported request method; it does not
+/// describe every method registered by the HTTP ecosystem. The broader registered-method
 /// list is [`REAL_HTTP_METHODS`].
 ///
 /// This distinction is important when classifying an incoming method: a method can be a
 /// registered HTTP method without being implemented by Blank. The list is a slice of string
 /// references so the method tokens can be compared without allocating new strings.
-pub const SUPPORTED_HTTP_METHODS: &[&str] = &[HTTP_METHOD_GET, HTTP_METHOD_POST];
+pub const SUPPORTED_HTTP_METHODS: &[&str] = &[
+    HTTP_METHOD_GET,
+    HTTP_METHOD_POST,
+    HTTP_METHOD_PUT,
+    HTTP_METHOD_PATCH,
+    HTTP_METHOD_DELETE,
+    HTTP_METHOD_HEAD,
+    HTTP_METHOD_OPTIONS,
+];
 
 /// The collection of registered HTTP method tokens recognized by Blank for method
 /// classification.
@@ -738,6 +812,12 @@ pub const HTTP_CREATED: &str = "201 Created";
 /// communicates the no-content response semantics through the status code itself.
 pub const HTTP_NO_CONTENT: &str = "204 No Content";
 
+/// The HTTP status-line value for a `206 Partial Content` response.
+pub const HTTP_PARTIAL_CONTENT: &str = "206 Partial Content";
+
+/// The HTTP status-line value for a `304 Not Modified` response.
+pub const HTTP_NOT_MODIFIED: &str = "304 Not Modified";
+
 /// The HTTP status-line value for a `301 Moved Permanently` redirect response.
 ///
 /// The value is `301 Moved Permanently`. It indicates that the requested resource has moved
@@ -828,6 +908,9 @@ pub const HTTP_REQUEST_TIMEOUT: &str = "408 Request Timeout";
 /// identifier retains the existing name `HTTP_PAYLOAD_TOO_LARGE` while its stored reason
 /// phrase is `Content Too Large`.
 pub const HTTP_PAYLOAD_TOO_LARGE: &str = "413 Content Too Large";
+
+/// The HTTP status-line value for a `416 Range Not Satisfiable` response.
+pub const HTTP_RANGE_NOT_SATISFIABLE: &str = "416 Range Not Satisfiable";
 
 /// The HTTP status-line value for a `429 Too Many Requests` response.
 ///
@@ -996,3 +1079,9 @@ pub const ERROR_SPAWN_SERVER_THREAD: BlankError = 4;
 /// not contain the panic payload or a backtrace; any such diagnostic information must be
 /// obtained from the relevant panic or thread-handling context.
 pub const ERROR_SERVER_THREAD_PANIC: BlankError = 5;
+
+/// Error code returned when the runtime-backed server mode is unavailable.
+///
+/// The code is `6`. It is used on platforms where Blank does not yet provide a runtime
+/// socket reactor. The blocking server remains available on those platforms.
+pub const ERROR_RUNTIME_UNSUPPORTED: BlankError = 6;

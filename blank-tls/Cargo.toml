@@ -1,0 +1,6 @@
+[package]
+name = "blank-tls"
+version = "0.2.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "TLS crate for the Blank framework"

@@ -11,37 +11,40 @@
 //! A request follows this path:
 //!
 //! 1. A [`Blank`] value owns the configured host, TCP port, and route registry.
-//! 2. `serve_await` or `serve_async` binds a [`TcpListener`] to that address. The
-//!    asynchronous-named entry point means that the listener runs on a background
-//!    operating-system thread; it does not create a Future or require an async runtime.
-//! 3. The listener accepts a TCP connection and assigns it to a bounded worker thread.
+//! 2. `serve_await` and `serve_async` use the legacy blocking listener. `serve_rt`
+//!    binds a nonblocking listener on Blank's runtime and drives socket readiness with
+//!    the Linux epoll backend.
+//! 3. The blocking listener assigns accepted connections to bounded OS threads; the
+//!    runtime listener dispatches them as executor tasks.
 //! 4. The worker reads one HTTP request, enforcing the configured header, body, and
 //!    time limits, then parses the request line, headers, URL query, and supported form
 //!    fields.
 //! 5. The parsed request is matched against the route registry. A matching
 //!    [`BlankView`] receives an immutable request and a mutable response builder.
 //! 6. The response builder is serialized with a content length, content type,
-//!    connection-close header, any additional response headers, and the body bytes.
-//! 7. The worker writes the response and closes the TCP connection.
+//!    connection policy, any additional response headers, and the body bytes.
+//! 7. The worker writes the response and either continues with a pipelined request or
+//!    closes the TCP connection.
 //!
 //! ## Concurrency model
 //!
-//! The listener uses blocking `accept()` rather than repeatedly checking an idle
-//! socket. The operating system can therefore put the listener thread to sleep until
-//! a connection arrives. Accepted connections are handled by separate worker threads,
-//! subject to `MAX_ACTIVE_CONNECTIONS`; Blank does not create an unbounded thread for
-//! every incoming client. Completed workers are reaped, and shutdown joins the workers
-//! that are still active.
+//! The legacy listener uses blocking `accept()` rather than repeatedly checking an
+//! idle socket. The operating system can therefore put the listener thread to sleep
+//! until a connection arrives. Accepted connections use bounded OS worker threads.
+//! `serve_rt` instead uses the executor and reactor, dispatching requests as tasks and
+//! enforcing the same active-connection limit. Synchronous handlers run on runtime
+//! workers; keep them short and use async handlers with `spawn_blocking` for long
+//! blocking work.
 //!
 //! ## Protocol and implementation boundaries
 //!
-//! The implementation reads a request body using `Content-Length`. A non-empty
-//! `Transfer-Encoding` header is rejected as not implemented, so chunked request bodies
-//! are not supported by this implementation. The response writer sends
-//! `Connection: close`, and the reader handles one request per connection rather than
-//! keeping a connection alive for multiple requests. The parser supports the HTTP
-//! versions and methods listed in the constants module; a known method that is not in
-//! the supported set is distinguished from an unknown method.
+//! The implementation reads request bodies using either `Content-Length` or
+//! `Transfer-Encoding: chunked`; chunked bodies are decoded and subject to the same
+//! maximum body size. Other transfer codings and requests combining both framing
+//! mechanisms are rejected. HTTP/1.1 connections support bounded keep-alive and ordered
+//! pipelining; HTTP/1.0 persistence requires explicit opt-in. The parser supports the
+//! HTTP versions and methods listed in the constants module; a known method that is
+//! not in the supported set is distinguished from an unknown method.
 //!
 //! ## Examples
 //!
@@ -77,6 +80,8 @@
 //! ```
 //!
 
+#[cfg(not(target_os = "linux"))]
+use crate::constants::ERROR_RUNTIME_UNSUPPORTED;
 use crate::constants::{
     BODY_BAD_GATEWAY, BODY_BAD_REQUEST, BODY_CONTENT_TOO_LARGE, BODY_FORBIDDEN,
     BODY_GATEWAY_TIMEOUT, BODY_HTTP_VERSION_NOT_SUPPORTED, BODY_INTERNAL_SERVER_ERROR,
@@ -90,28 +95,110 @@ use crate::constants::{
     HTTP_BAD_REQUEST, HTTP_BUFFER, HTTP_CONNECTION_CLOSE, HTTP_CONTENT_DISPOSITION_HEADER,
     HTTP_CONTENT_LENGTH_HEADER, HTTP_CONTENT_TYPE_HEADER, HTTP_CREATED, HTTP_FORBIDDEN, HTTP_FOUND,
     HTTP_GATEWAY_TIMEOUT, HTTP_HEADER_END, HTTP_HEADER_FIELDS_TOO_LARGE,
-    HTTP_INTERNAL_SERVER_ERROR, HTTP_LINE_END, HTTP_METHOD_GET, HTTP_METHOD_NOT_ALLOWED,
-    HTTP_METHOD_POST, HTTP_MOVED_PERMANENTLY, HTTP_NO_CONTENT, HTTP_NOT_FOUND,
-    HTTP_NOT_IMPLEMENTED, HTTP_OK, HTTP_PAYLOAD_TOO_LARGE, HTTP_REQUEST_TIMEOUT,
-    HTTP_REQUEST_TIMEOUT_MS, HTTP_RESPONSE_CONNECTION, HTTP_RESPONSE_CONTENT_LENGTH,
-    HTTP_RESPONSE_CONTENT_TYPE, HTTP_RESPONSE_LOCATION, HTTP_RESPONSE_SET_COOKIE,
-    HTTP_RESPONSE_VERSION, HTTP_SERVICE_UNAVAILABLE, HTTP_TOO_MANY_REQUESTS,
-    HTTP_TRANSFER_ENCODING_HEADER, HTTP_UNAUTHORIZED, HTTP_VERSION_NOT_SUPPORTED,
-    HTTP_WRITE_TIMEOUT_MS, LOCALHOST, MAX_ACTIVE_CONNECTIONS, MAX_FORM_FIELD_SIZE, MAX_FORM_FIELDS,
-    MAX_HTTP_BODY_SIZE, MAX_HTTP_HEADER_SIZE, MULTIPART_BOUNDARY_PARAMETER,
-    MULTIPART_BOUNDARY_PREFIX, MULTIPART_FILENAME_PARAMETER, MULTIPART_FINAL_MARKER,
-    MULTIPART_NAME_PARAMETER, REAL_HTTP_METHODS, SERVER_THREAD_NAME, SERVER_WAKE_TIMEOUT_MS,
-    SUPPORTED_HTTP_METHODS, SUPPORTED_HTTP_VERSIONS,
+    HTTP_INTERNAL_SERVER_ERROR, HTTP_LINE_END, HTTP_METHOD_DELETE, HTTP_METHOD_GET,
+    HTTP_METHOD_HEAD, HTTP_METHOD_NOT_ALLOWED, HTTP_METHOD_OPTIONS, HTTP_METHOD_PATCH,
+    HTTP_METHOD_POST, HTTP_METHOD_PUT, HTTP_MOVED_PERMANENTLY, HTTP_NO_CONTENT, HTTP_NOT_FOUND,
+    HTTP_NOT_IMPLEMENTED, HTTP_NOT_MODIFIED, HTTP_OK, HTTP_PARTIAL_CONTENT, HTTP_PAYLOAD_TOO_LARGE,
+    HTTP_RANGE_NOT_SATISFIABLE, HTTP_REQUEST_TIMEOUT, HTTP_REQUEST_TIMEOUT_MS,
+    HTTP_RESPONSE_CONNECTION, HTTP_RESPONSE_CONTENT_LENGTH, HTTP_RESPONSE_CONTENT_TYPE,
+    HTTP_RESPONSE_LOCATION, HTTP_RESPONSE_SET_COOKIE, HTTP_RESPONSE_VERSION,
+    HTTP_SERVICE_UNAVAILABLE, HTTP_TOO_MANY_REQUESTS, HTTP_TRANSFER_ENCODING_HEADER,
+    HTTP_UNAUTHORIZED, HTTP_VERSION_NOT_SUPPORTED, HTTP_WRITE_TIMEOUT_MS, LOCALHOST,
+    MAX_ACTIVE_CONNECTIONS, MAX_FORM_FIELD_SIZE, MAX_FORM_FIELDS, MAX_HTTP_BODY_SIZE,
+    MAX_HTTP_HEADER_SIZE, MULTIPART_BOUNDARY_PARAMETER, MULTIPART_BOUNDARY_PREFIX,
+    MULTIPART_FILENAME_PARAMETER, MULTIPART_FINAL_MARKER, MULTIPART_NAME_PARAMETER,
+    REAL_HTTP_METHODS, SERVER_THREAD_NAME, SERVER_WAKE_TIMEOUT_MS, SUPPORTED_HTTP_METHODS,
+    SUPPORTED_HTTP_VERSIONS,
 };
+use crate::router::{RouteMatch, Router, async_handler};
+#[cfg(target_os = "linux")]
+use crate::runtime::executor::{Executor, TimeoutError, TimerHandle};
+#[cfg(target_os = "linux")]
+use crate::runtime::net::TcpStream as RuntimeTcpStream;
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::fmt;
+use std::fs;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::ops::Deref;
-use std::sync::Arc;
+use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
+
+type SharedState = Arc<dyn Any + Send + Sync + 'static>;
+
+const HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS: u64 = 15_000;
+const HTTP_MAX_REQUESTS_PER_CONNECTION: usize = 100;
+
+#[cfg(target_os = "linux")]
+struct ActiveConnection(Arc<AtomicUsize>);
+
+#[cfg(target_os = "linux")]
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+type BeforeHook = Arc<dyn Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static>;
+type AfterHook = Arc<dyn Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static>;
+
+#[derive(Clone, Default)]
+struct RequestState(Option<SharedState>);
+
+#[derive(Clone, Default)]
+struct MiddlewareConfig {
+    before: Vec<BeforeHook>,
+    after: Vec<AfterHook>,
+    groups: Vec<GroupMiddleware>,
+}
+
+#[derive(Clone)]
+struct GroupMiddleware {
+    prefix: String,
+    before: Vec<BeforeHook>,
+    after: Vec<AfterHook>,
+}
+
+impl fmt::Debug for RequestState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("RequestState")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for RequestState {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RequestState {}
+
+impl MiddlewareConfig {
+    fn groups_for_path(&self, path: &str) -> Vec<&GroupMiddleware> {
+        let mut groups = self
+            .groups
+            .iter()
+            .filter(|group| route_group_matches(&group.prefix, path))
+            .collect::<Vec<_>>();
+        groups.sort_by_key(|group| route_segment_count(&group.prefix));
+        groups
+    }
+}
 
 /// A TCP port number used by a Blank server.
 ///
@@ -261,6 +348,167 @@ pub type BlankQuery = HashMap<String, Vec<String>>;
 /// ```
 pub type BlankForms = HashMap<String, Vec<String>>;
 
+#[derive(Clone, Debug)]
+enum RequestText {
+    Owned(String),
+    Backed(Range<usize>),
+}
+
+impl Default for RequestText {
+    fn default() -> Self {
+        Self::Owned(String::new())
+    }
+}
+
+impl RequestText {
+    fn as_str<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>) -> &'a str {
+        match self {
+            Self::Owned(value) => value,
+            Self::Backed(range) => {
+                let bytes = &backing.expect("borrowed request text has a backing buffer")[..];
+                std::str::from_utf8(&bytes[range.clone()])
+                    .expect("parsed request text is valid UTF-8")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RequestBytes {
+    Owned(Vec<u8>),
+    Backed(Range<usize>),
+}
+
+impl Default for RequestBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl RequestBytes {
+    fn as_slice<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>) -> &'a [u8] {
+        match self {
+            Self::Owned(value) => value,
+            Self::Backed(range) => {
+                &backing.expect("borrowed request body has a backing buffer")[range.clone()]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HeaderRange {
+    name: Range<usize>,
+    value: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum HeaderSource {
+    Owned(BlankHeaders),
+    Backed(Vec<HeaderRange>),
+}
+
+#[derive(Debug)]
+struct RequestHeaders {
+    source: HeaderSource,
+    cached: OnceLock<BlankHeaders>,
+}
+
+impl Default for RequestHeaders {
+    fn default() -> Self {
+        Self {
+            source: HeaderSource::Owned(BlankHeaders::new()),
+            cached: OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for RequestHeaders {
+    fn clone(&self) -> Self {
+        let cached = OnceLock::new();
+        if let Some(headers) = self.cached.get() {
+            let _ = cached.set(headers.clone());
+        }
+        Self {
+            source: self.source.clone(),
+            cached,
+        }
+    }
+}
+
+impl RequestHeaders {
+    fn backed(headers: Vec<HeaderRange>) -> Self {
+        Self {
+            source: HeaderSource::Backed(headers),
+            cached: OnceLock::new(),
+        }
+    }
+
+    fn as_map<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>) -> &'a BlankHeaders {
+        self.cached.get_or_init(|| match &self.source {
+            HeaderSource::Owned(headers) => headers.clone(),
+            HeaderSource::Backed(headers) => {
+                let bytes = &backing.expect("borrowed headers have a backing buffer")[..];
+                let mut values = BlankHeaders::new();
+                for header in headers {
+                    let name = std::str::from_utf8(&bytes[header.name.clone()])
+                        .expect("parsed header names are valid UTF-8")
+                        .to_ascii_lowercase();
+                    let value = std::str::from_utf8(&bytes[header.value.clone()])
+                        .expect("parsed header values are valid UTF-8")
+                        .to_string();
+                    values.entry(name).or_default().push(value);
+                }
+                values
+            }
+        })
+    }
+
+    fn first_value<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>, name: &str) -> Option<&'a str> {
+        match &self.source {
+            HeaderSource::Owned(headers) => headers
+                .get(&name.to_ascii_lowercase())
+                .and_then(|values| values.first())
+                .map(String::as_str),
+            HeaderSource::Backed(headers) => {
+                let bytes = &backing.expect("borrowed headers have a backing buffer")[..];
+                headers
+                    .iter()
+                    .find(|header| bytes[header.name.clone()].eq_ignore_ascii_case(name.as_bytes()))
+                    .map(|header| {
+                        std::str::from_utf8(&bytes[header.value.clone()])
+                            .expect("parsed header values are valid UTF-8")
+                    })
+            }
+        }
+    }
+
+    fn has_token(&self, backing: Option<&Arc<Vec<u8>>>, name: &str, expected: &str) -> bool {
+        match &self.source {
+            HeaderSource::Owned(headers) => headers
+                .get(&name.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+                .flat_map(|value| value.split(','))
+                .any(|value| value.trim().eq_ignore_ascii_case(expected)),
+            HeaderSource::Backed(headers) => {
+                let bytes = &backing.expect("borrowed headers have a backing buffer")[..];
+                headers
+                    .iter()
+                    .filter(|header| {
+                        bytes[header.name.clone()].eq_ignore_ascii_case(name.as_bytes())
+                    })
+                    .any(|header| {
+                        std::str::from_utf8(&bytes[header.value.clone()])
+                            .expect("parsed header values are valid UTF-8")
+                            .split(',')
+                            .any(|value| value.trim().eq_ignore_ascii_case(expected))
+                    })
+            }
+        }
+    }
+}
+
 /// The parsed HTTP request passed to a registered [`BlankView`].
 ///
 /// A `BlankReq` is created by the HTTP parser for a single accepted connection. The
@@ -274,7 +522,7 @@ pub type BlankForms = HashMap<String, Vec<String>>;
 ///
 /// - `method`, `route`, and `version` describe the request line;
 /// - `headers` stores normalized header names and all values for repeated headers;
-/// - `body` stores the request payload exactly as bytes;
+/// - `body` stores the decoded request payload as bytes;
 /// - `query` stores decoded URL query parameters;
 /// - `forms` stores supported URL-encoded and multipart text fields.
 ///
@@ -317,36 +565,44 @@ pub type BlankForms = HashMap<String, Vec<String>>;
 /// For payloads that may not be UTF-8, use `body()` rather than assuming `body_text()`
 /// will succeed. A UTF-8 conversion failure is reported as `std::str::Utf8Error` and
 /// does not mutate or discard the original bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct BlankReq {
     /// The method token from the request line, stored as received after whitespace
     /// separation. Method support is checked by the parser before a request is passed
     /// to a view. Use [`BlankReq::method`] for read-only access and [`BlankReq::is_get`]
     /// or [`BlankReq::is_post`] for the convenience checks provided here.
-    method: String,
+    method: RequestText,
 
-    /// The origin-form request path used for exact route lookup, without its query
-    /// string. A request target `/users/4?expand=true` therefore stores `/users/4` here.
-    /// The registered route is matched against this path; query parameters are exposed
-    /// separately through [`BlankReq::query`] and its lookup methods.
-    route: String,
+    /// The origin-form request path used for trie matching, without its query string.
+    /// A request target `/users/4?expand=true` therefore stores `/users/4` here. The
+    /// matched route's decoded captures are exposed separately through [`BlankReq::param`]
+    /// and [`BlankReq::params`].
+    route: RequestText,
+
+    /// Decoded values captured by `:parameter` and `*catch-all` route segments.
+    params: HashMap<String, String>,
 
     /// The HTTP version token from the request line. The parser validates this token
     /// against the supported-version list before constructing the request. It remains
     /// available for handlers that need to inspect which supported version the client
     /// used.
-    version: String,
+    version: RequestText,
 
     /// All parsed request headers. Names are normalized to lowercase and each name
     /// maps to a vector so that repeated header fields remain accessible. Prefer
     /// [`BlankReq::header`] for the first value or [`BlankReq::header_values`] when
     /// repeated values matter.
-    headers: BlankHeaders,
+    headers: RequestHeaders,
 
-    /// The request body as received, limited by the configured maximum body size and
-    /// the parsed `Content-Length`. It remains a byte vector because HTTP payloads are
-    /// not necessarily text. Use [`BlankReq::body_text`] only when UTF-8 is appropriate.
-    body: Vec<u8>,
+    /// The request payload after transfer framing is removed, limited by the configured
+    /// maximum body size. Length-framed bodies are represented as a byte range into the
+    /// shared request buffer; chunked bodies are decoded into owned bytes. HTTP payloads
+    /// remain bytes because they are not necessarily text. Use [`BlankReq::body_text`]
+    /// only when UTF-8 is appropriate.
+    body: RequestBytes,
+
+    /// Reusable request bytes backing parsed line tokens, headers, and body.
+    backing: Option<Arc<Vec<u8>>>,
 
     /// Decoded query parameters extracted from the request target. Repeated keys keep
     /// all values in insertion order. Query parsing errors prevent the request from
@@ -357,6 +613,42 @@ pub struct BlankReq {
     /// URL-encoded fields and multipart text fields are included; multipart file parts
     /// are skipped by the current implementation.
     forms: BlankForms,
+
+    /// Shared typed state configured on the application serving this request.
+    state: RequestState,
+}
+
+impl PartialEq for BlankReq {
+    fn eq(&self, other: &Self) -> bool {
+        self.method() == other.method()
+            && self.route() == other.route()
+            && self.params == other.params
+            && self.version() == other.version()
+            && self.headers() == other.headers()
+            && self.body() == other.body()
+            && self.query == other.query
+            && self.forms == other.forms
+            && self.state == other.state
+    }
+}
+
+impl Eq for BlankReq {}
+
+impl fmt::Debug for BlankReq {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlankReq")
+            .field("method", &self.method())
+            .field("route", &self.route())
+            .field("params", &self.params)
+            .field("version", &self.version())
+            .field("headers", &self.headers())
+            .field("body", &self.body())
+            .field("query", &self.query)
+            .field("forms", &self.forms)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 /// Provides read-only map access to a request's headers.
@@ -398,7 +690,7 @@ impl Deref for BlankReq {
     /// deref coercion, while `request.header("Accept")` uses the dedicated
     /// case-insensitive accessor.
     fn deref(&self) -> &Self::Target {
-        &self.headers
+        self.headers.as_map(self.backing.as_ref())
     }
 }
 
@@ -427,15 +719,14 @@ impl BlankReq {
     /// }
     /// ```
     pub fn method(&self) -> &str {
-        &self.method
+        self.method.as_str(self.backing.as_ref())
     }
 
     /// Returns the path used to select the registered view, excluding the query string.
     ///
-    /// Route lookup is an exact string lookup after registration-time normalization
-    /// adds a leading slash when needed. This accessor does not return a full URL and
-    /// does not include `?key=value` parameters. Use [`BlankReq::query`] or
-    /// [`BlankReq::query_value`] to inspect those parameters.
+    /// The returned path is the request path, not the registered route pattern. It
+    /// excludes the query string; use [`BlankReq::query`] or [`BlankReq::query_value`]
+    /// to inspect query parameters.
     ///
     /// # Examples
     ///
@@ -455,7 +746,70 @@ impl BlankReq {
     /// }
     /// ```
     pub fn route(&self) -> &str {
-        &self.route
+        self.route.as_str(self.backing.as_ref())
+    }
+
+    /// Returns the decoded value captured for one named path parameter.
+    ///
+    /// Parameters are populated after a route matches. Values captured by `:name`
+    /// contain one decoded path segment; values captured by `*name` contain the
+    /// remaining decoded path, including any intervening slashes. A plus sign remains
+    /// a plus sign in path values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{BlankReq, BlankRes};
+    /// fn user(request: &BlankReq, response: &mut BlankRes) {
+    ///     response.text(request.param("id").unwrap_or("missing"));
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use blank_web::BlankReq;
+    /// let request = BlankReq::default();
+    /// assert_eq!(request.param("id"), None);
+    /// ```
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.params.get(name).map(String::as_str)
+    }
+
+    /// Returns all decoded path parameters captured for the matched route.
+    ///
+    /// The map is empty before a route is matched and for routes without parameters.
+    /// Parameter names are those used in the registered `:name` or `*name` segments.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{BlankReq, BlankRes};
+    /// fn show_parameters(request: &BlankReq, response: &mut BlankRes) {
+    ///     response.text(format!("{:?}", request.params()));
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use blank_web::BlankReq;
+    /// assert!(BlankReq::default().params().is_empty());
+    /// ```
+    pub fn params(&self) -> &HashMap<String, String> {
+        &self.params
+    }
+
+    /// Returns the application state as the requested type, when configured.
+    ///
+    /// The state is shared by reference across request handlers. The requested type
+    /// must be the same concrete type passed to [`Blank::state`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::BlankReq;
+    /// let request = BlankReq::default();
+    /// assert!(request.state::<String>().is_none());
+    /// ```
+    pub fn state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.state.0.as_deref()?.downcast_ref::<T>()
     }
 
     /// Returns the HTTP version token accepted by the request parser.
@@ -480,7 +834,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn version(&self) -> &str {
-        &self.version
+        self.version.as_str(self.backing.as_ref())
     }
 
     /// Returns the complete parsed header map.
@@ -506,7 +860,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn headers(&self) -> &BlankHeaders {
-        &self.headers
+        self.headers.as_map(self.backing.as_ref())
     }
 
     /// Returns the first value associated with a request header name.
@@ -535,10 +889,7 @@ impl BlankReq {
     ///
     /// Use [`BlankReq::header_values`] when every repeated value is significant.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .get(&name.to_ascii_lowercase())
-            .and_then(|values| values.first())
-            .map(String::as_str)
+        self.headers.first_value(self.backing.as_ref(), name)
     }
 
     /// Returns all values associated with a request header name.
@@ -565,6 +916,7 @@ impl BlankReq {
     /// ```
     pub fn header_values(&self, name: &str) -> Option<&[String]> {
         self.headers
+            .as_map(self.backing.as_ref())
             .get(&name.to_ascii_lowercase())
             .map(Vec::as_slice)
     }
@@ -592,7 +944,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn body(&self) -> &[u8] {
-        &self.body
+        self.body.as_slice(self.backing.as_ref())
     }
 
     /// Interprets the request body as UTF-8 and returns it as text.
@@ -621,7 +973,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn body_text(&self) -> Result<&str, std::str::Utf8Error> {
-        std::str::from_utf8(&self.body)
+        std::str::from_utf8(self.body())
     }
 
     /// Returns the first `Content-Type` request header, if one was supplied.
@@ -839,7 +1191,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn is_post(&self) -> bool {
-        self.method == HTTP_METHOD_POST
+        self.method() == HTTP_METHOD_POST
     }
 
     /// Reports whether the parsed method token is exactly `GET`.
@@ -866,19 +1218,17 @@ impl BlankReq {
     /// }
     /// ```
     pub fn is_get(&self) -> bool {
-        self.method == HTTP_METHOD_GET
+        self.method() == HTTP_METHOD_GET
     }
 }
 
-/// The function signature accepted by [`Blank::route_func`].
+/// Compatibility function-pointer type accepted by Blank's route builders.
 ///
 /// A view receives a shared reference to the parsed request and a mutable reference to
 /// a response builder. The request can be inspected but not modified; the response is
 /// the place where the handler chooses a status, body, content type, headers, cookies,
-/// or redirect. A view is a plain function pointer (`fn`), not a capturing closure or a
-/// dynamically allocated trait object. State needed by a view must therefore be
-/// available through other program-level mechanisms or represented by a plain function
-/// that can access it.
+/// or redirect. Route builders accept this function-pointer type as well as capturing
+/// closures. Handlers are stored as shared, thread-safe callables.
 ///
 /// The view does not write to the TCP stream. After the function returns, Blank
 /// serializes the response and writes it on the connection worker.
@@ -898,10 +1248,12 @@ impl BlankReq {
 /// ```
 ///
 /// ```
-/// use blank_web::{BlankReq, BlankRes};
-/// fn api_status(_request: &BlankReq, response: &mut BlankRes) {
-///     response.status("200 OK").json(r#"{"status":"ready"}"#);
-/// }
+/// use blank_web::{Blank, BlankRes};
+/// let greeting = String::from("hello");
+/// let mut app = Blank::new();
+/// app.get("/", move |_, response: &mut BlankRes| {
+///     response.text(greeting.clone());
+/// });
 /// ```
 pub type BlankView = fn(rq: &BlankReq, out: &mut BlankRes);
 
@@ -996,11 +1348,12 @@ blank_output!(BlankText, CONTENT_TYPE_TEXT);
 ///
 /// The enum keeps the body representation and its default media type together. Textual
 /// variants wrap their content in a dedicated output type, allowing JSON, HTML, and
-/// plain text to retain distinct default content types. The binary variant stores raw
-/// bytes and defaults to `application/octet-stream`.
+/// plain text to retain distinct default content types. Binary and streaming variants
+/// default to `application/octet-stream`.
 ///
 /// This type is private because callers configure response bodies through
-/// [`BlankRes::json`], [`BlankRes::html`], [`BlankRes::text`], and [`BlankRes::binary`];
+/// [`BlankRes::json`], [`BlankRes::html`], [`BlankRes::text`], [`BlankRes::binary`],
+/// and [`BlankRes::stream`];
 /// they do not need to construct or match this enum directly. The methods below are the
 /// common internal interface used by the response serializer.
 ///
@@ -1010,6 +1363,7 @@ blank_output!(BlankText, CONTENT_TYPE_TEXT);
 /// - A call to `response.html("<p>hello</p>")` selects `BlankBody::Html`.
 /// - A call to `response.text("hello")` selects `BlankBody::Text`.
 /// - A call to `response.binary(vec![0, 1, 2])` selects `BlankBody::Binary`.
+/// - A call to `response.stream(chunks)` selects `BlankBody::Stream`.
 ///
 /// These are descriptions of the internal variants; application code should use the
 /// `BlankRes` methods rather than the private enum directly.
@@ -1023,6 +1377,50 @@ enum BlankBody {
     Text(BlankText),
     /// Arbitrary bytes, using `application/octet-stream` unless overridden on `BlankRes`.
     Binary(Vec<u8>),
+    /// Lazily produced chunks, framed by the response writer using chunked encoding.
+    Stream(StreamBody),
+}
+
+#[derive(Clone)]
+struct StreamBody(Arc<Mutex<Box<dyn Iterator<Item = Vec<u8>> + Send>>>);
+
+impl StreamBody {
+    fn new(iterator: impl Iterator<Item = Vec<u8>> + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Box::new(iterator))))
+    }
+
+    fn next_chunk(&self) -> Option<Vec<u8>> {
+        self.0
+            .lock()
+            .expect("stream response iterator mutex was poisoned")
+            .next()
+    }
+}
+
+impl fmt::Debug for StreamBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("StreamBody").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for StreamBody {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for StreamBody {}
+
+fn encode_sse_event(data: String) -> Vec<u8> {
+    let normalized = data.replace("\r\n", "\n").replace('\r', "\n");
+    let mut event = Vec::with_capacity(normalized.len() + 16);
+    for line in normalized.split('\n') {
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(line.as_bytes());
+        event.extend_from_slice(b"\r\n");
+    }
+    event.extend_from_slice(b"\r\n");
+    event
 }
 
 impl BlankBody {
@@ -1030,26 +1428,28 @@ impl BlankBody {
     ///
     /// Textual variants expose the UTF-8 bytes of their stored `String`; the binary
     /// variant already contains bytes and is returned without an encoding conversion.
-    /// The returned slice borrows the enum's stored content, so serialization can write
-    /// it without making another body copy. This method intentionally hides which
-    /// variant is active from the response writer.
+    /// Streaming bodies return an empty slice because their iterator is consumed by
+    /// the socket writer. Other returned slices borrow the enum's stored content, so
+    /// serialization can write it without making another body copy.
     ///
     /// Internal examples:
     /// - `Text("hello")` yields the bytes for `hello`.
     /// - `Binary(vec![0, 255])` yields those exact two bytes, including the non-text byte.
+    /// - A streaming body yields an empty slice until its iterator is written.
     fn content(&self) -> &[u8] {
         match self {
             Self::Json(content) => content.content().as_bytes(),
             Self::Html(content) => content.content().as_bytes(),
             Self::Text(content) => content.content().as_bytes(),
             Self::Binary(content) => content,
+            Self::Stream(_) => &[],
         }
     }
 
     /// Returns the default media type implied by the active body variant.
     ///
     /// JSON, HTML, and text variants use the constants attached to their corresponding
-    /// generated output wrappers. Binary data uses the octet-stream constant. A
+    /// generated output wrappers. Binary and streaming bodies use the octet-stream constant. A
     /// `BlankRes` may separately carry a custom content type; in that case
     /// [`BlankRes::response_content_type`] selects the override instead of this default.
     ///
@@ -1063,6 +1463,14 @@ impl BlankBody {
             Self::Html(_) => BlankHTML::CONTENT_TYPE,
             Self::Text(_) => BlankText::CONTENT_TYPE,
             Self::Binary(_) => CONTENT_TYPE_OCTET_STREAM,
+            Self::Stream(_) => CONTENT_TYPE_OCTET_STREAM,
+        }
+    }
+
+    fn stream(&self) -> Option<StreamBody> {
+        match self {
+            Self::Stream(stream) => Some(stream.clone()),
+            _ => None,
         }
     }
 }
@@ -1076,8 +1484,9 @@ impl BlankBody {
 ///
 /// A newly created response has status `200 OK`, an empty plain-text body, and no
 /// additional headers. Calling a body setter replaces the previous body. `json`,
-/// `html`, and `text` select their corresponding default media types; `binary` selects
-/// octet-stream. Calling `content_type` overrides the media type used during output.
+/// `html`, and `text` select their corresponding default media types; `binary` and
+/// `stream` select octet-stream. Calling `content_type` overrides the media type used
+/// during output.
 /// The response methods return `&mut Self`, so configuration calls can be chained.
 ///
 /// Header helpers normalize accepted names to lowercase. `header` appends a value,
@@ -1124,8 +1533,8 @@ pub struct BlankRes {
     /// string, so callers of `status` are responsible for supplying a valid value.
     status: &'static str,
 
-    /// Owned response payload and its default media type. Text and binary variants
-    /// remain distinct so the serializer can write arbitrary bytes without text conversion.
+    /// Response payload and its default media type. Text and binary variants remain
+    /// distinct; stream variants hold an iterator consumed by the socket writer.
     body: BlankBody,
 
     /// Additional application-configured response headers. Keys are lowercase and
@@ -1281,6 +1690,83 @@ impl BlankRes {
         self.body = BlankBody::Binary(content.into());
         self.content_type = Some(CONTENT_TYPE_OCTET_STREAM.to_string());
         self
+    }
+
+    /// Streams lazily produced byte chunks using HTTP chunked transfer encoding.
+    ///
+    /// The iterator is consumed only after the response headers have been written.
+    /// Each non-empty item becomes one HTTP chunk; empty items are skipped, and the
+    /// server writes the terminating chunk when the iterator ends. This avoids
+    /// buffering the complete response in memory. The default content type is
+    /// `application/octet-stream`; call [`BlankRes::content_type`] to override it.
+    ///
+    /// Calling this method replaces any previously configured body and clears a prior
+    /// custom content type. The iterator must be owned and `Send + 'static` because
+    /// responses may be moved to runtime workers. It is synchronous: use short,
+    /// non-blocking iterator steps, and do not perform blocking I/O inside it. Cloning
+    /// a response shares the iterator's progress.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::BlankRes;
+    ///
+    /// let mut response = BlankRes::new();
+    /// response.stream([b"first ".to_vec(), b"second".to_vec()]);
+    /// assert!(response.body().is_empty());
+    /// assert_eq!(response.response_content_type(), "application/octet-stream");
+    /// ```
+    pub fn stream<I, B>(&mut self, chunks: I) -> &mut Self
+    where
+        I: IntoIterator<Item = B>,
+        I::IntoIter: Send + 'static,
+        B: Into<Vec<u8>> + Send + 'static,
+    {
+        self.body = BlankBody::Stream(StreamBody::new(
+            chunks.into_iter().map(|chunk| chunk.into()),
+        ));
+        self.content_type = None;
+        self
+    }
+
+    /// Streams data-only Server-Sent Events.
+    ///
+    /// Each iterator item becomes one SSE event with a `data:` field. Newline
+    /// characters inside an item produce additional `data:` lines, and CRLF/CR line
+    /// endings are normalized. The response uses `text/event-stream; charset=utf-8`,
+    /// sets `Cache-Control: no-cache`, and is sent with chunked transfer encoding.
+    /// Use [`BlankRes::stream`] when each iterator item should be an opaque HTTP chunk
+    /// rather than an SSE event.
+    ///
+    /// The iterator is consumed lazily as described by [`BlankRes::stream`]. Items
+    /// must be owned and thread-safe for the lifetime of the response.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::BlankRes;
+    ///
+    /// let mut response = BlankRes::new();
+    /// response.sse(["connected".to_string(), "ready".to_string()]);
+    /// assert_eq!(
+    ///     response.response_content_type(),
+    ///     "text/event-stream; charset=utf-8"
+    /// );
+    /// assert!(response.body().is_empty());
+    /// ```
+    pub fn sse<I, B>(&mut self, events: I) -> &mut Self
+    where
+        I: IntoIterator<Item = B>,
+        I::IntoIter: Send + 'static,
+        B: Into<String> + Send + 'static,
+    {
+        self.stream(
+            events
+                .into_iter()
+                .map(|event| encode_sse_event(event.into())),
+        );
+        self.content_type("text/event-stream; charset=utf-8")
+            .set_header("Cache-Control", "no-cache")
     }
 
     /// Replaces the HTTP status line value used when the response is serialized.
@@ -2017,9 +2503,9 @@ impl BlankRes {
     /// Returns the current response body as bytes.
     ///
     /// Textual response variants are exposed as their UTF-8 bytes; the binary variant
-    /// is exposed unchanged. The slice borrows the response and is useful for tests,
-    /// inspection, and code that needs to verify the configured payload before the
-    /// server serializes it. It does not include HTTP headers or the status line.
+    /// is exposed unchanged. A streaming response returns an empty slice because its
+    /// iterator is consumed only when the server writes the response. The slice borrows
+    /// the response and does not include HTTP headers or the status line.
     ///
     /// # Examples
     ///
@@ -2044,7 +2530,8 @@ impl BlankRes {
     ///
     /// If a custom content type was accepted through [`BlankRes::content_type`], that
     /// value is returned. Otherwise, the method returns the default associated with the
-    /// active body variant: JSON, HTML, plain text, or octet-stream for binary bytes.
+    /// active body variant: JSON, HTML, plain text, or octet-stream for binary and
+    /// streaming bodies.
     /// The returned string is borrowed from the response or from a static constant.
     ///
     /// # Examples
@@ -2174,12 +2661,13 @@ fn is_valid_cookie_value(value: &str) -> bool {
 // Serializes a response into the exact byte sequence written to a client socket.
 //
 // This private macro centralizes response framing so normal view responses, parser
-// errors, and overload responses use the same wire format. Its four arguments are the
-// status value, a byte slice for the body, the content-type value, and a map of
-// additional response headers. It calculates Content-Length from the body byte count
-// (not from a character count), emits the configured HTTP version and standard
-// Connection: close header, appends every stored additional-header value, writes the
-// blank line that ends the header section, and finally appends the body bytes.
+// errors, and overload responses use the same wire format. Its arguments are the status
+// value, a byte slice for the body, content type, application headers, whether to append
+// the body, an optional connection directive, and an optional chunked-framing flag.
+// Fixed bodies use Content-Length; streaming bodies use Transfer-Encoding: chunked.
+// It appends every stored application header except Connection (which is managed by the
+// server), writes the blank line that ends the header section, and appends fixed body
+// bytes when requested.
 //
 // The body argument is treated as bytes from the start. This is important for binary
 // responses: converting the body to text would corrupt arbitrary byte sequences.
@@ -2187,35 +2675,82 @@ fn is_valid_cookie_value(value: &str) -> bool {
 // macro is a serializer, not a second validation layer.
 //
 // Conceptual examples:
-// - A text response passes `b"hello"`, a text content type, and the response header map.
-// - A binary response passes the original byte slice, octet-stream, and the same map.
-// - A parser error passes a short static body and an empty additional-header map.
+// - A text response passes its body, content type, response headers, and `true`.
+// - A HEAD response passes the represented body and headers with `false`.
+// - A parser error passes its body, an empty header map, and `true`.
 macro_rules! http_return {
     (
         $res_code:expr,
         $content:expr,
         $content_type:expr,
-        $headers:expr
+        $headers:expr,
+        $include_body:expr
+    ) => {
+        http_return!(
+            $res_code,
+            $content,
+            $content_type,
+            $headers,
+            $include_body,
+            HTTP_CONNECTION_CLOSE,
+            false
+        )
+    };
+    (
+        $res_code:expr,
+        $content:expr,
+        $content_type:expr,
+        $headers:expr,
+        $include_body:expr,
+        $connection:expr
+    ) => {
+        http_return!(
+            $res_code,
+            $content,
+            $content_type,
+            $headers,
+            $include_body,
+            $connection,
+            false
+        )
+    };
+    (
+        $res_code:expr,
+        $content:expr,
+        $content_type:expr,
+        $headers:expr,
+        $include_body:expr,
+        $connection:expr,
+        $chunked:expr
     ) => {{
         // Keep the body as bytes so binary responses remain intact.
         let content: &[u8] = $content;
+        let include_body: bool = $include_body;
+        let chunked: bool = $chunked;
+        let framing_header = if chunked {
+            "Transfer-Encoding: chunked\r\n".to_string()
+        } else {
+            format!("{}: {}\r\n", HTTP_RESPONSE_CONTENT_LENGTH, content.len())
+        };
 
         // Make the response line and standard headers.
         let mut response = format!(
-            "{} {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n",
+            "{} {}\r\n{}{}: {}\r\n{}: {}\r\n",
             HTTP_RESPONSE_VERSION,
             $res_code,
-            HTTP_RESPONSE_CONTENT_LENGTH,
-            content.len(),
+            framing_header,
             HTTP_RESPONSE_CONTENT_TYPE,
             $content_type,
             HTTP_RESPONSE_CONNECTION,
-            HTTP_CONNECTION_CLOSE,
+            $connection,
         )
         .into_bytes();
 
         // Add every stored header value.
         for (name, values) in ($headers).iter() {
+            if name.eq_ignore_ascii_case(HTTP_RESPONSE_CONNECTION) {
+                continue;
+            }
             for value in values {
                 response.extend_from_slice(format!("{}: {}\r\n", name, value).as_bytes());
             }
@@ -2223,26 +2758,108 @@ macro_rules! http_return {
 
         // Finish the headers and append the response body.
         response.extend_from_slice(HTTP_LINE_END);
-        response.extend_from_slice(content);
+        if include_body && !$res_code.starts_with("204 ") && !$res_code.starts_with("304 ") {
+            response.extend_from_slice(content);
+        }
 
         response
     }};
 }
 
+fn serialize_response(
+    response: &BlankRes,
+    is_head_request: bool,
+    connection: &str,
+) -> (Vec<u8>, Option<StreamBody>) {
+    let stream = response.body.stream();
+    let chunked = stream.is_some();
+    let content = if chunked {
+        &[][..]
+    } else {
+        response.body.content()
+    };
+    let bytes = http_return!(
+        response.status,
+        content,
+        response.response_content_type(),
+        &response.headers,
+        !is_head_request && !chunked,
+        connection,
+        chunked
+    );
+    (bytes, if is_head_request { None } else { stream })
+}
+
+fn next_stream_chunk(stream: &StreamBody) -> Option<Vec<u8>> {
+    loop {
+        let chunk = stream.next_chunk()?;
+        if !chunk.is_empty() {
+            return Some(chunk);
+        }
+    }
+}
+
+fn write_chunked_stream_timeout(client: &mut TcpStream, stream: &StreamBody) -> io::Result<()> {
+    while let Some(chunk) = next_stream_chunk(stream) {
+        write_all_timeout(client, format!("{:x}\r\n", chunk.len()).as_bytes())?;
+        write_all_timeout(client, &chunk)?;
+        write_all_timeout(client, HTTP_LINE_END)?;
+    }
+    write_all_timeout(client, b"0\r\n\r\n")
+}
+
+#[cfg(target_os = "linux")]
+async fn write_all_timeout_rt(
+    client: &mut RuntimeTcpStream,
+    timers: &TimerHandle,
+    content: &[u8],
+) -> io::Result<()> {
+    match timers
+        .timeout(
+            client.write_all(content),
+            Duration::from_millis(HTTP_WRITE_TIMEOUT_MS),
+        )
+        .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(TimeoutError::Elapsed) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+        Err(TimeoutError::Timer(_)) => Err(io::Error::other("runtime timer failed")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn write_chunked_stream_rt(
+    client: &mut RuntimeTcpStream,
+    timers: &TimerHandle,
+    stream: &StreamBody,
+) -> io::Result<()> {
+    while let Some(chunk) = next_stream_chunk(stream) {
+        write_all_timeout_rt(client, timers, format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+        write_all_timeout_rt(client, timers, &chunk).await?;
+        write_all_timeout_rt(client, timers, HTTP_LINE_END).await?;
+    }
+    write_all_timeout_rt(client, timers, b"0\r\n\r\n").await
+}
+
 /// A configurable HTTP server and route registry.
 ///
-/// `Blank` stores the local bind host, TCP port, and a map from normalized route paths
-/// to [`BlankView`] function pointers. It is the main entry point for creating a server:
+/// `Blank` stores the local bind host, TCP port, and a segment-trie route registry.
+/// Route handlers are shared, thread-safe callables; [`BlankView`] remains available
+/// as a function-pointer alias for compatibility. It is the main entry point for creating a server:
 /// configure the bind address, register views, and then choose a blocking or
 /// background-thread serving method.
 ///
-/// Routes are matched by exact path. Registration ensures that a route begins with `/`,
-/// but it does not perform parameter matching, wildcard matching, trailing-slash
-/// rewriting, or query-string matching. Query strings are parsed separately and are
-/// available through [`BlankReq`]. Registering the same normalized path again replaces
-/// its previous view.
+/// Static path segments, `:parameter` segments, and `*catch-all` segments are supported.
+/// Static segments take precedence over parameters, which take precedence over
+/// catch-all segments. Query strings are parsed separately and are available through
+/// [`BlankReq`].
+/// [`Blank::route_func`] registers an any-method fallback. When method routes exist for a
+/// path, a request with another supported method receives 405 and a sorted `Allow` header.
+/// HEAD uses an explicit HEAD route when present, otherwise the GET route with its body
+/// omitted.
 ///
-/// The listener receives a snapshot of the route map when the server starts. The
+/// The listener receives a snapshot of the router when the server starts. The
 /// serving methods clone the current map into shared server state; later modifications
 /// to the original `Blank` value do not update a running listener. Configure routes
 /// before starting the server.
@@ -2275,7 +2892,6 @@ macro_rules! http_return {
 ///
 /// For an operating-system-selected port or background execution, use
 /// [`Blank::serve_async`] and retain its [`BlankServer`] handle.
-#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Blank {
     /// TCP Port on which the server listens on.
     tcp_port: Port,
@@ -2285,8 +2901,37 @@ pub struct Blank {
     /// localhost is the only available host right now by default.
     host: Host,
 
-    /// All registered routes and their views.
-    routes: HashMap<String, BlankView>,
+    /// Registered exact, parameter, and catch-all routes.
+    router: Router,
+
+    /// Application-wide state shared by all requests.
+    state: Option<SharedState>,
+
+    /// Global and route-group hooks copied into each running server snapshot.
+    middleware: MiddlewareConfig,
+}
+
+/// A route-registration scope created by [`Blank::group`].
+///
+/// The group's prefix is applied to every registered route. Its before hooks execute
+/// after global before hooks, and its after hooks execute before global after hooks.
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::{Blank, BlankReq, BlankRes};
+/// fn users(_: &BlankReq, out: &mut BlankRes) { out.text("users"); }
+/// let mut app = Blank::new();
+/// app.group("/api", |group| {
+///     group.get("/users", users);
+/// });
+/// assert!(app.has_route("/api/users"));
+/// ```
+pub struct BlankGroup<'a> {
+    app: &'a mut Blank,
+    prefix: String,
+    before: Vec<BeforeHook>,
+    after: Vec<AfterHook>,
 }
 
 impl Blank {
@@ -2316,8 +2961,164 @@ impl Blank {
         Self {
             tcp_port: DEFAULT_PORT,
             host: LOCALHOST.to_string(),
-            routes: HashMap::new(),
+            router: Router::default(),
+            state: None,
+            middleware: MiddlewareConfig::default(),
         }
+    }
+
+    /// Sets the application-wide typed state shared with request handlers.
+    ///
+    /// The value must be `Send + Sync + 'static` because connections are handled on
+    /// worker threads. A later call replaces the previous state. Handlers retrieve it
+    /// with [`BlankReq::state`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::Blank;
+    /// let mut app = Blank::new();
+    /// app.state(String::from("service configuration"));
+    /// ```
+    pub fn state<T: Any + Send + Sync + 'static>(&mut self, state: T) -> &mut Self {
+        self.state = Some(Arc::new(state));
+        self
+    }
+
+    /// Mounts a directory at a URL prefix and serves regular files securely.
+    ///
+    /// Files are resolved beneath the canonicalized directory root. Absolute paths,
+    /// parent segments, NUL bytes, and symlinks escaping the root are rejected. The
+    /// response includes a guessed content type, ETag, Last-Modified, Accept-Ranges,
+    /// If-None-Match, If-Modified-Since, and single-range `bytes=start-end` support.
+    ///
+    /// A directory request resolves `index.html`. Missing, inaccessible, or unsafe
+    /// paths return `404 Not Found`; invalid ranges return `416 Range Not Satisfiable`.
+    /// HEAD falls back to GET and strips the response body.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use blank_web::Blank;
+    /// let mut app = Blank::new();
+    /// app.static_dir("/assets", "./public");
+    /// app.serve().unwrap();
+    /// ```
+    pub fn static_dir<P: AsRef<Path>>(&mut self, prefix: &str, root: P) -> &mut Self {
+        let prefix = normalize_route(prefix);
+        let root = fs::canonicalize(root.as_ref()).unwrap_or_else(|_| root.as_ref().to_path_buf());
+        let exact = prefix.clone();
+        let pattern = if prefix == "/" {
+            "/*path".to_string()
+        } else {
+            format!("{prefix}/*path")
+        };
+
+        let exact_root = root.clone();
+        self.get(&exact, move |request, response| {
+            serve_static_request(request, response, &exact_root, "");
+        });
+
+        let pattern_root = root;
+        self.get(&pattern, move |request, response| {
+            let path = request.param("path").unwrap_or("");
+            serve_static_request(request, response, &pattern_root, path);
+        });
+        self
+    }
+
+    /// Alias for [`Blank::static_dir`] with a plural name for directory mounts.
+    pub fn static_files<P: AsRef<Path>>(&mut self, prefix: &str, root: P) -> &mut Self {
+        self.static_dir(prefix, root)
+    }
+
+    /// Registers a global before hook.
+    ///
+    /// Hooks run in registration order for every valid request, including requests that
+    /// become 404 or 405 responses. Return `true` to short-circuit route dispatch;
+    /// return `false` to continue. After hooks still run after a short-circuit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.before(|_: &BlankReq, response: &mut BlankRes| {
+    ///     response.set_header("X-Checked", "true");
+    ///     false
+    /// });
+    /// ```
+    pub fn before<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static,
+    {
+        self.middleware.before.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers a global after hook.
+    ///
+    /// Global after hooks run after route-group after hooks and execute for normal,
+    /// short-circuited, 404, and 405 responses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.after(|_: &BlankReq, response: &mut BlankRes| {
+    ///     response.set_header("X-Processed", "true");
+    /// });
+    /// ```
+    pub fn after<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.middleware.after.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers routes and hooks under a shared path prefix.
+    ///
+    /// The group's before hooks run after global before hooks; its after hooks run
+    /// before global after hooks. Prefix matching is segment-based, so `/api` also
+    /// scopes `/api/missing` but not `/apix`. Parameter segments are supported in the
+    /// prefix. Group hooks run for 404 and 405 responses within the prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn users(_: &BlankReq, out: &mut BlankRes) { out.text("users"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.get("/users", users);
+    /// });
+    /// assert!(app.has_route("/api/users"));
+    /// ```
+    pub fn group<F>(&mut self, prefix: &str, configure: F) -> &mut Self
+    where
+        F: FnOnce(&mut BlankGroup<'_>),
+    {
+        let mut group = BlankGroup {
+            app: self,
+            prefix: normalize_group_prefix(prefix),
+            before: Vec::new(),
+            after: Vec::new(),
+        };
+        configure(&mut group);
+        let BlankGroup {
+            app,
+            prefix,
+            before,
+            after,
+        } = group;
+        app.middleware.groups.push(GroupMiddleware {
+            prefix,
+            before,
+            after,
+        });
+        app
     }
 
     /// Sets the host or IP-address string used when the listener binds.
@@ -2425,19 +3226,21 @@ impl Blank {
         self.tcp_port
     }
 
-    /// Registers a view function for an exact request path.
+    /// Registers an any-method fallback view for a path pattern.
     ///
     /// If `route` does not begin with `/`, a leading slash is added before the entry is
-    /// stored. No other normalization is performed: paths are not made lowercase,
-    /// trailing slashes are not removed, and path parameters or wildcard patterns are
-    /// not interpreted. At request time, the parsed path must match the stored key
-    /// exactly. Query strings are excluded from the route key and can be read from the
-    /// request's query accessors.
+    /// stored. No other normalization is performed: paths are not made lowercase, and
+    /// trailing slashes are not removed. A segment beginning with `:` captures one
+    /// path component, while a final segment beginning with `*` captures the remaining
+    /// path. Static segments take precedence over parameters, which take precedence over
+    /// catch-all segments. Query strings are excluded from the route pattern and can be
+    /// read from the request's query accessors.
     ///
-    /// Registering a route whose normalized key already exists replaces the previous
-    /// function. The method returns `&mut Self` to allow chained registrations. A running
-    /// server uses the route-map snapshot taken when it started, so register or replace
-    /// routes before invoking a serving method.
+    /// The fallback is used for any method that does not have a method-specific
+    /// registration for the same path pattern. Registering the same normalized path
+    /// pattern again replaces the previous function. The method returns `&mut Self` to
+    /// allow chained registrations. A running server uses the router snapshot taken when it started,
+    /// so register or replace routes before invoking a serving method.
     ///
     /// # Examples
     ///
@@ -2458,19 +3261,251 @@ impl Blank {
     /// app.route_func("/health", replacement); // Replaces the existing view.
     /// assert_eq!(app.route_count(), 1);
     /// ```
-    pub fn route_func(&mut self, route: &str, view: BlankView) -> &mut Self {
-        let route = normalize_route(route);
-        self.routes.insert(route, view);
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn user(_: &BlankReq, out: &mut BlankRes) { out.text("user"); }
+    /// let mut app = Blank::new();
+    /// app.route_func("/users/:id", user);
+    /// app.route_func("/static/*path", user);
+    /// assert_eq!(app.route_count(), 2);
+    /// ```
+    pub fn route_func<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.router.add_any(&normalize_route(route), Arc::new(view));
         self
+    }
+
+    /// Registers an asynchronous any-method handler.
+    ///
+    /// The handler takes owned request and response values and returns a future that
+    /// produces the response. This supports ordinary `async fn` items and capturing
+    /// async closures. Async routes run only with [`Blank::serve_rt`]; the legacy
+    /// blocking server responds with 501 for them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn index(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.text("async index");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.route_async("/", index);
+    /// assert!(app.has_route("/"));
+    /// ```
+    pub fn route_async<F, Fut>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        self.router
+            .add_async_any(&normalize_route(route), async_handler(view));
+        self
+    }
+
+    /// Registers an asynchronous handler for a specific HTTP method.
+    ///
+    /// The method is normalized to uppercase. Method-specific handlers retain the
+    /// router's normal precedence and 405/`Allow` behavior. Use [`Blank::serve_rt`] to
+    /// execute async routes; the legacy blocking server responds with 501 for them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn list(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.json("[]");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.route_method_async("/items", "get", list);
+    /// assert!(app.has_route("/items"));
+    /// ```
+    pub fn route_method_async<F, Fut>(&mut self, route: &str, method: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        self.router.add_async_method(
+            &normalize_route(route),
+            &method.to_ascii_uppercase(),
+            async_handler(view),
+        );
+        self
+    }
+
+    fn route_method<F>(&mut self, route: &str, method: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.router
+            .add_method(&normalize_route(route), method, Arc::new(view));
+        self
+    }
+
+    /// Registers a handler for GET requests to a path pattern.
+    ///
+    /// A matching GET route takes precedence over an any-method [`Blank::route_func`]
+    /// fallback. A GET route also serves HEAD requests when no explicit HEAD handler
+    /// is registered; the HEAD response body is omitted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn index(_: &BlankReq, out: &mut BlankRes) { out.text("index"); }
+    /// let mut app = Blank::new();
+    /// app.get("/", index);
+    /// assert!(app.has_route("/"));
+    /// ```
+    pub fn get<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_GET, view)
+    }
+
+    /// Registers a handler for POST requests to a path pattern.
+    ///
+    /// A matching POST route takes precedence over an any-method
+    /// [`Blank::route_func`] fallback.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn create(_: &BlankReq, out: &mut BlankRes) { out.created(); }
+    /// let mut app = Blank::new();
+    /// app.post("/items", create);
+    /// assert!(app.has_route("/items"));
+    /// ```
+    pub fn post<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_POST, view)
+    }
+
+    /// Registers a handler for PUT requests to a path pattern.
+    ///
+    /// A matching PUT route takes precedence over an any-method
+    /// [`Blank::route_func`] fallback.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn replace(_: &BlankReq, out: &mut BlankRes) { out.text("replaced"); }
+    /// let mut app = Blank::new();
+    /// app.put("/items/1", replace);
+    /// assert!(app.has_route("/items/1"));
+    /// ```
+    pub fn put<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_PUT, view)
+    }
+
+    /// Registers a handler for PATCH requests to a path pattern.
+    ///
+    /// A matching PATCH route takes precedence over an any-method
+    /// [`Blank::route_func`] fallback.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn update(_: &BlankReq, out: &mut BlankRes) { out.text("updated"); }
+    /// let mut app = Blank::new();
+    /// app.patch("/items/1", update);
+    /// assert!(app.has_route("/items/1"));
+    /// ```
+    pub fn patch<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_PATCH, view)
+    }
+
+    /// Registers a handler for DELETE requests to a path pattern.
+    ///
+    /// A matching DELETE route takes precedence over an any-method
+    /// [`Blank::route_func`] fallback.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn remove(_: &BlankReq, out: &mut BlankRes) { out.no_content(); }
+    /// let mut app = Blank::new();
+    /// app.delete("/items/1", remove);
+    /// assert!(app.has_route("/items/1"));
+    /// ```
+    pub fn delete<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_DELETE, view)
+    }
+
+    /// Registers a handler for HEAD requests to a path pattern.
+    ///
+    /// An explicit HEAD handler takes precedence over the fallback to a GET handler.
+    /// Regardless of the selected handler, the serialized response body is omitted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn metadata(_: &BlankReq, out: &mut BlankRes) { out.header("X-Resource", "item"); }
+    /// let mut app = Blank::new();
+    /// app.head("/items", metadata);
+    /// assert!(app.has_route("/items"));
+    /// ```
+    pub fn head<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_HEAD, view)
+    }
+
+    /// Registers a handler for OPTIONS requests to a path pattern.
+    ///
+    /// A matching OPTIONS route takes precedence over an any-method
+    /// [`Blank::route_func`] fallback.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn options(_: &BlankReq, out: &mut BlankRes) { out.header("Allow", "GET, HEAD"); }
+    /// let mut app = Blank::new();
+    /// app.options("/items", options);
+    /// assert!(app.has_route("/items"));
+    /// ```
+    pub fn options<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.route_method(route, HTTP_METHOD_OPTIONS, view)
     }
 
     /// Checks whether the normalized route key is present in the registry.
     ///
-    /// The supplied path is passed through the same leading-slash normalization used
-    /// by [`Blank::route_func`], so checking `health` finds a route registered as
-    /// `/health`. Matching is otherwise exact. This method examines the configuration
-    /// held by this `Blank` value; it does not inspect a separately running server's
-    /// already-cloned route snapshot.
+    /// The supplied pattern is passed through the same leading-slash normalization
+    /// used by every route builder, so checking `health` finds a route registered as
+    /// `/health`. Parameter and catch-all names must match their registered pattern.
+    /// This method examines the configuration held by this `Blank` value; it does not
+    /// inspect a separately running server's already-cloned router snapshot.
     ///
     /// # Examples
     ///
@@ -2488,15 +3523,16 @@ impl Blank {
     /// assert!(!app.has_route("/missing"));
     /// ```
     pub fn has_route(&self, route: &str) -> bool {
-        self.routes.contains_key(&normalize_route(route))
+        self.router.has_path(&normalize_route(route))
     }
 
     /// Removes the route associated with the normalized path.
     ///
     /// The same leading-slash normalization used during registration is applied before
-    /// removal. The return value is `true` when an entry existed and was removed, or
-    /// `false` when no matching entry was present. This affects the configuration in
-    /// this `Blank` value; it does not rewrite the route snapshot of a server that has
+    /// removal. Every method-specific and any-method registration for the path pattern
+    /// is removed. The return value is `true` when at least one entry existed, or `false`
+    /// when no matching entry was present. This affects the configuration in this
+    /// `Blank` value; it does not rewrite the route snapshot of a server that has
     /// already started.
     ///
     /// # Examples
@@ -2516,7 +3552,7 @@ impl Blank {
     /// assert!(!app.remove_route("unknown"));
     /// ```
     pub fn remove_route(&mut self, route: &str) -> bool {
-        self.routes.remove(&normalize_route(route)).is_some()
+        self.router.remove_path(&normalize_route(route))
     }
 
     /// Removes every route from this server configuration.
@@ -2544,16 +3580,16 @@ impl Blank {
     /// assert_eq!(app.route_count(), 1);
     /// ```
     pub fn clear_routes(&mut self) -> &mut Self {
-        self.routes.clear();
+        self.router.clear();
         self
     }
 
     /// Returns the number of currently registered route keys.
     ///
-    /// The count reflects the `Blank` configuration at the time of the call. Registering
-    /// a duplicate normalized key replaces its view and does not increase the count;
-    /// removing a present route decreases it by one. This method does not count active
-    /// connections, workers, or routes in a server snapshot that was started earlier.
+    /// The count reflects registered any-method and method-specific handlers. Registering
+    /// a duplicate normalized path/method key replaces its view and does not increase the
+    /// count. This method does not count active connections, workers, or routes in a
+    /// server snapshot that was started earlier.
     ///
     /// # Examples
     ///
@@ -2574,7 +3610,7 @@ impl Blank {
     /// assert_eq!(app.route_count(), 1);
     /// ```
     pub fn route_count(&self) -> usize {
-        self.routes.len()
+        self.router.route_count()
     }
 
     /// Binds the configured address and runs the listener on the current thread.
@@ -2588,7 +3624,7 @@ impl Blank {
     ///
     /// The listener uses blocking operating-system socket operations. It does not busy
     /// poll an idle socket. Each accepted connection is assigned to a bounded worker
-    /// thread, and the route map is cloned when serving begins. This method is useful
+    /// thread, and the router is cloned when serving begins. This method is useful
     /// when the server should own the main thread. Use [`Blank::serve_async`] when the
     /// caller needs the server to run on a background thread and wants a stop handle.
     ///
@@ -2613,7 +3649,9 @@ impl Blank {
         let server = bind_server(&self.host, self.tcp_port)?;
         run_server(
             server,
-            Arc::new(self.routes.clone()),
+            Arc::new(self.router.clone()),
+            self.state.clone(),
+            Arc::new(self.middleware.clone()),
             Arc::new(AtomicBool::new(false)),
         )
     }
@@ -2621,7 +3659,7 @@ impl Blank {
     /// Runs the server with the same blocking behavior as [`Blank::serve_await`].
     ///
     /// `serve` is an alias rather than a separate execution mode. It binds the
-    /// configured host and port, clones the current route map for the listener, and
+    /// configured host and port, clones the current router for the listener, and
     /// blocks the calling thread in the server loop. The result reports the same
     /// `BlankError` failures as `serve_await`.
     ///
@@ -2644,6 +3682,100 @@ impl Blank {
     /// ```
     pub fn serve(&self) -> Result<(), BlankError> {
         self.serve_await()
+    }
+
+    /// Runs the server using Blank's asynchronous runtime and nonblocking sockets.
+    ///
+    /// This mode binds an asynchronous TCP listener, polls connections through the
+    /// runtime reactor, and dispatches each request as a runtime task. Async handlers
+    /// registered with [`Blank::route_async`] and [`Blank::route_method_async`] are
+    /// awaited directly. Synchronous handlers also run on runtime workers; keep them
+    /// short and use an async handler with `spawn_blocking` for long blocking work.
+    ///
+    /// The call blocks while the server is running, like [`Blank::serve`]. It returns
+    /// when the accept loop fails. The current runtime socket backend is Linux-only;
+    /// other platforms return [`crate::constants::ERROR_RUNTIME_UNSUPPORTED`]. The existing blocking
+    /// `serve` and `serve_await` methods remain unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn home(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.text("served by Blank's runtime");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.route_method_async("/", "GET", home);
+    /// app.serve_rt().expect("runtime server failed");
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn serve_rt(&self) -> Result<(), BlankError> {
+        let worker_count = thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        let executor = Executor::new(worker_count).map_err(|_| ERROR_SPAWN_SERVER_THREAD)?;
+        let mut listener = executor
+            .tcp_listener((self.host.as_str(), self.tcp_port))
+            .map_err(|_| ERROR_BIND_SERVER)?;
+        let routes = Arc::new(self.router.clone());
+        let state = self.state.clone();
+        let middleware = Arc::new(self.middleware.clone());
+        let active = Arc::new(AtomicUsize::new(0));
+        let timers = executor.timer_handle();
+        let executor_ref = &executor;
+
+        executor.block_on(async move {
+            loop {
+                let (mut client, _) = listener
+                    .accept()
+                    .await
+                    .map_err(|_| ERROR_ACCEPT_CONNECTION)?;
+
+                if active.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    let response = http_return!(
+                        HTTP_SERVICE_UNAVAILABLE,
+                        BODY_SERVICE_UNAVAILABLE.as_bytes(),
+                        CONTENT_TYPE_TEXT,
+                        &HashMap::<String, Vec<String>>::new(),
+                        true
+                    );
+                    let write = client.write_all(&response);
+                    let _ = timers
+                        .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                        .await;
+                    continue;
+                }
+
+                let connection = ActiveConnection(Arc::clone(&active));
+                let task = handle_connection_rt(
+                    client,
+                    Arc::clone(&routes),
+                    state.clone(),
+                    Arc::clone(&middleware),
+                    timers.clone(),
+                    connection,
+                );
+                drop(executor_ref.spawn(task));
+            }
+        })
+    }
+
+    /// Returns [`crate::constants::ERROR_RUNTIME_UNSUPPORTED`] where no runtime socket reactor exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, constants::ERROR_RUNTIME_UNSUPPORTED};
+    /// let app = Blank::new();
+    /// assert_eq!(app.serve_rt(), Err(ERROR_RUNTIME_UNSUPPORTED));
+    /// ```
+    #[cfg(not(target_os = "linux"))]
+    pub fn serve_rt(&self) -> Result<(), BlankError> {
+        Err(ERROR_RUNTIME_UNSUPPORTED)
     }
 
     /// Binds the configured address and starts the listener on a background OS thread.
@@ -2686,11 +3818,13 @@ impl Blank {
         let address = server.local_addr().map_err(|_| ERROR_BIND_SERVER)?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let routes = Arc::new(self.routes.clone());
+        let routes = Arc::new(self.router.clone());
+        let state = self.state.clone();
+        let middleware = Arc::new(self.middleware.clone());
 
         let handle = thread::Builder::new()
             .name(SERVER_THREAD_NAME.to_string())
-            .spawn(move || run_server(server, routes, thread_stop))
+            .spawn(move || run_server(server, routes, state, middleware, thread_stop))
             .map_err(|_| ERROR_SPAWN_SERVER_THREAD)?;
 
         Ok(BlankServer {
@@ -2698,6 +3832,271 @@ impl Blank {
             address,
             thread: Some(handle),
         })
+    }
+}
+
+impl BlankGroup<'_> {
+    /// Registers a before hook scoped to this route group.
+    ///
+    /// Return `true` to short-circuit route dispatch. Group hooks run after global
+    /// before hooks and also apply to 404 and 405 responses under the group's prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.before(|_: &BlankReq, _: &mut BlankRes| false);
+    /// });
+    /// ```
+    pub fn before<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static,
+    {
+        self.before.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an after hook scoped to this route group.
+    ///
+    /// Group after hooks run in reverse group nesting order before global after hooks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.after(|_: &BlankReq, _: &mut BlankRes| {});
+    /// });
+    /// ```
+    pub fn after<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.after.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an any-method fallback route under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("ok"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.route_func("/health", handler); });
+    /// assert!(app.has_route("/api/health"));
+    /// ```
+    pub fn route_func<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.route_func(&route, view);
+        self
+    }
+
+    /// Registers an asynchronous any-method handler under the group prefix.
+    ///
+    /// The handler takes owned request and response values and returns a response.
+    /// Async handlers require [`Blank::serve_rt`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn health(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.text("ok");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.route_async("/health", health); });
+    /// assert!(app.has_route("/api/health"));
+    /// ```
+    pub fn route_async<F, Fut>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.route_async(&route, view);
+        self
+    }
+
+    /// Registers an asynchronous method-specific handler under the group prefix.
+    ///
+    /// The method is normalized to uppercase. Async handlers require
+    /// [`Blank::serve_rt`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn create(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.created();
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.route_method_async("/items", "POST", create);
+    /// });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn route_method_async<F, Fut>(&mut self, route: &str, method: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.route_method_async(&route, method, view);
+        self
+    }
+
+    /// Registers a GET handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("ok"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.get("/health", handler); });
+    /// assert!(app.has_route("/api/health"));
+    /// ```
+    pub fn get<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.get(&route, view);
+        self
+    }
+
+    /// Registers a POST handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.created(); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.post("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn post<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.post(&route, view);
+        self
+    }
+
+    /// Registers a PUT handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("updated"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.put("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn put<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.put(&route, view);
+        self
+    }
+
+    /// Registers a PATCH handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("patched"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.patch("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn patch<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.patch(&route, view);
+        self
+    }
+
+    /// Registers a DELETE handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.no_content(); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.delete("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn delete<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.delete(&route, view);
+        self
+    }
+
+    /// Registers a HEAD handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.header("X-Item", "yes"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.head("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn head<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.head(&route, view);
+        self
+    }
+
+    /// Registers an OPTIONS handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.header("Allow", "GET"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.options("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn options<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.options(&route, view);
+        self
     }
 }
 
@@ -2937,11 +4336,13 @@ fn loopback_address(address: SocketAddr) -> SocketAddr {
 /// fails, that client is not dispatched and the loop continues. On exit, the listener
 /// joins every worker still recorded in the list before returning its final result.
 ///
-/// The shared route map is immutable while workers use it. The `Arc` lets each worker
+/// The shared router is immutable while workers use it. The `Arc` lets each worker
 /// own a reference without copying the full map for every lookup.
 fn run_server(
     server: TcpListener,
-    routes: Arc<HashMap<String, BlankView>>,
+    routes: Arc<Router>,
+    state: Option<SharedState>,
+    middleware: Arc<MiddlewareConfig>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), BlankError> {
     // Keep worker handles so completed workers can be reaped and shutdown is clean.
@@ -2975,9 +4376,11 @@ fn run_server(
         }
 
         let routes = Arc::clone(&routes);
+        let state = state.clone();
+        let middleware = Arc::clone(&middleware);
         let worker = thread::Builder::new()
             .name(CLIENT_THREAD_NAME.to_string())
-            .spawn(move || handle_connection(client, routes));
+            .spawn(move || handle_connection(client, routes, state, middleware));
 
         match worker {
             Ok(worker) => workers.push(worker),
@@ -3034,7 +4437,8 @@ fn write_service_unavailable(mut client: TcpStream) {
         HTTP_SERVICE_UNAVAILABLE,
         BODY_SERVICE_UNAVAILABLE.as_bytes(),
         CONTENT_TYPE_TEXT,
-        &HashMap::<String, Vec<String>>::new()
+        &HashMap::<String, Vec<String>>::new(),
+        true
     );
 
     let _ = write_all_timeout(&mut client, &response);
@@ -3061,6 +4465,54 @@ fn normalize_route(route: &str) -> String {
     }
 }
 
+fn normalize_group_prefix(prefix: &str) -> String {
+    let prefix = normalize_route(prefix);
+    if prefix.len() > 1 {
+        prefix.trim_end_matches('/').to_string()
+    } else {
+        prefix
+    }
+}
+
+fn join_group_route(prefix: &str, route: &str) -> String {
+    let route = normalize_route(route);
+    if prefix == "/" {
+        route
+    } else {
+        format!("{}{}", prefix.trim_end_matches('/'), route)
+    }
+}
+
+fn route_segment_count(path: &str) -> usize {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .count()
+}
+
+fn route_group_matches(prefix: &str, path: &str) -> bool {
+    let prefix_segments = prefix.split('/').filter(|segment| !segment.is_empty());
+    let path_segments = path.split('/').filter(|segment| !segment.is_empty());
+    let path_segments = path_segments.collect::<Vec<_>>();
+
+    for (index, prefix_segment) in prefix_segments.enumerate() {
+        if prefix_segment.starts_with('*') {
+            return true;
+        }
+
+        let Some(path_segment) = path_segments.get(index) else {
+            return false;
+        };
+        if prefix_segment.starts_with(':') {
+            if path_segment.is_empty() {
+                return false;
+            }
+        } else if prefix_segment != *path_segment {
+            return false;
+        }
+    }
+    true
+}
+
 /// Categories of failures that can occur while reading a request from a TCP stream.
 ///
 /// This private enum distinguishes malformed input, header and body size limits,
@@ -3073,6 +4525,7 @@ fn normalize_route(route: &str) -> String {
 /// Examples of the mapping are: malformed request data becomes 400, an oversized
 /// header becomes 431, an oversized body becomes 413, unsupported transfer encoding
 /// becomes 501, and a read deadline becomes 408.
+#[derive(Debug, PartialEq, Eq)]
 enum RequestReadError {
     /// The bytes or request framing are malformed, incomplete, or otherwise invalid.
     BadRequest,
@@ -3080,12 +4533,23 @@ enum RequestReadError {
     HeaderTooLarge,
     /// The declared request body length exceeded the configured maximum body size.
     BodyTooLarge,
-    /// The request uses a non-empty Transfer-Encoding value that this reader does not implement.
+    /// The request uses a transfer coding other than `chunked`.
     NotImplemented,
     /// The absolute deadline for receiving the complete request expired.
     TimedOut,
     /// A socket read or timeout-configuration operation failed for another I/O reason.
     Io,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestBodyFraming {
+    ContentLength(usize),
+    Chunked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestBodyMetadata {
+    framing: RequestBodyFraming,
 }
 
 /// Maps a low-level request-read failure to the HTTP status and short text body.
@@ -3119,117 +4583,124 @@ impl RequestReadError {
     }
 }
 
-/// Reads exactly one complete HTTP request from a blocking TCP stream.
+/// Test adapter that reads one request using the persistent-buffer reader.
 ///
-/// The reader first accumulates bytes until it finds the header terminator. It then
-/// extracts request-body metadata, rejects non-empty `Transfer-Encoding`, verifies the
-/// body limit, and computes the total byte count from the header boundary plus
-/// `Content-Length`. It continues reading only until that count is reached and
-/// truncates any additional bytes so one connection produces at most one request.
-///
-/// One absolute deadline covers the entire read operation. Each socket read receives
-/// only the remaining time; the timeout is not restarted for every byte. The maximum
-/// header and body sizes are enforced before the complete buffer is returned. A clean
-/// end-of-stream before any bytes produces `Ok(None)`, which represents a client that
-/// closed without sending a request. End-of-stream after partial data is a malformed
-/// request. Timed-out reads, oversized input, unsupported transfer encoding, malformed
-/// metadata, and other I/O failures are returned as distinct `RequestReadError`
-/// variants.
-///
-/// This reader relies on `Content-Length` for body framing. It does not decode chunked
-/// transfer bodies. It also does not preserve pipelined requests because every response
-/// advertises `Connection: close` and the connection is closed after the first response.
-///
-/// Internal examples:
-/// - Headers ending in `\r\n\r\n` with no content length form a zero-length body request.
-/// - A request declaring `Content-Length: 5` is returned only after five body bytes have arrived.
-/// - A partial request followed by EOF is an error; an immediate EOF is `Ok(None)`.
+/// The server uses [`read_http_request_buffered`] directly so it can retain bytes for
+/// pipelined requests. This adapter exists for parser tests that expect an owned
+/// one-request buffer and intentionally discards any following request bytes.
+#[cfg(test)]
 fn read_http_request(client: &mut TcpStream) -> Result<Option<Vec<u8>>, RequestReadError> {
-    let mut request = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    let mut pending = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    let request_length = read_http_request_buffered(
+        client,
+        &mut pending,
+        Duration::from_millis(HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS),
+    )?;
+    Ok(request_length.map(|length| pending[..length].to_vec()))
+}
+
+/// Reads one complete length- or chunked-framed request while preserving following bytes.
+///
+/// The reader accumulates through the header terminator, enforces header/body limits,
+/// then reads either the declared length or through the chunked terminator. Bytes
+/// received before the request end is known may include a subsequent pipelined request;
+/// these stay in `pending` and the returned length identifies only the first request.
+/// An absolute request deadline applies after the first byte; while the buffer is empty,
+/// the supplied idle timeout is used and expiration closes the connection without an
+/// error response.
+fn read_http_request_buffered(
+    client: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    idle_timeout: Duration,
+) -> Result<Option<usize>, RequestReadError> {
     let mut buffer = HTTP_BUFFER;
-    let mut headers_complete = false;
-    let mut expected_length: Option<usize> = None;
-    let started = Instant::now();
-    let timeout = Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS);
+    let mut request_started = (!pending.is_empty()).then(Instant::now);
+    let mut expected_length = None;
+    let mut chunked_body_start = None;
+    let mut framing_known = false;
 
     loop {
-        // Once the header is known, read no more than the remaining request bytes.
-        let read_limit = match expected_length {
-            Some(length) => length.saturating_sub(request.len()).min(buffer.len()),
-            None => buffer.len(),
-        };
-
-        if read_limit == 0 {
-            return Ok(Some(request));
-        }
-
-        // Use one deadline for the whole request, not a fresh timeout per byte.
-        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
-            return Err(RequestReadError::TimedOut);
-        };
-
-        if remaining.is_zero() {
-            return Err(RequestReadError::TimedOut);
-        }
-
-        client
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| RequestReadError::Io)?;
-
-        let bytes_read = match client.read(&mut buffer[..read_limit]) {
-            Ok(0) => {
-                if request.is_empty() {
-                    return Ok(None);
-                }
-
-                return Err(RequestReadError::BadRequest);
-            }
-            Ok(bytes_read) => bytes_read,
-            Err(error)
-                if error.kind() == io::ErrorKind::TimedOut
-                    || error.kind() == io::ErrorKind::WouldBlock =>
-            {
-                return Err(RequestReadError::TimedOut);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(RequestReadError::Io),
-        };
-
-        request.extend_from_slice(&buffer[..bytes_read]);
-
-        // Locate and validate the header block once it has arrived.
-        if !headers_complete {
-            if let Some(end) = find_bytes(&request, HTTP_HEADER_END) {
-                if end > MAX_HTTP_HEADER_SIZE {
+        if !framing_known {
+            if let Some(header_end) = find_bytes(pending, HTTP_HEADER_END) {
+                if header_end > MAX_HTTP_HEADER_SIZE {
                     return Err(RequestReadError::HeaderTooLarge);
                 }
 
-                let header = &request[..end];
-                let (content_length, has_transfer_encoding) = request_body_metadata(header)?;
-
-                if has_transfer_encoding {
-                    return Err(RequestReadError::NotImplemented);
+                let body_start = header_end + HTTP_HEADER_END.len();
+                match request_body_metadata(&pending[..header_end])?.framing {
+                    RequestBodyFraming::ContentLength(content_length) => {
+                        if content_length > MAX_HTTP_BODY_SIZE {
+                            return Err(RequestReadError::BodyTooLarge);
+                        }
+                        expected_length = Some(
+                            body_start
+                                .checked_add(content_length)
+                                .ok_or(RequestReadError::BadRequest)?,
+                        );
+                    }
+                    RequestBodyFraming::Chunked => chunked_body_start = Some(body_start),
                 }
-
-                if content_length > MAX_HTTP_BODY_SIZE {
-                    return Err(RequestReadError::BodyTooLarge);
-                }
-
-                let total_length = end + HTTP_HEADER_END.len() + content_length;
-                headers_complete = true;
-                expected_length = Some(total_length);
-            } else if request.len() > MAX_HTTP_HEADER_SIZE {
+                framing_known = true;
+            } else if pending.len() > MAX_HTTP_HEADER_SIZE {
                 return Err(RequestReadError::HeaderTooLarge);
             }
         }
 
-        // Return exactly one request. Extra pipelined bytes are ignored because
-        // Blank sends Connection: close for every response.
-        if let Some(total_length) = expected_length
-            && request.len() >= total_length
+        if let Some(length) = expected_length
+            && pending.len() >= length
         {
-            request.truncate(total_length);
-            return Ok(Some(request));
+            return Ok(Some(length));
+        }
+
+        if let Some(body_start) = chunked_body_start
+            && let Some((encoded_length, _)) = scan_chunked_body(&pending[body_start..])?
+        {
+            return Ok(Some(
+                body_start
+                    .checked_add(encoded_length)
+                    .ok_or(RequestReadError::BadRequest)?,
+            ));
+        }
+
+        let remaining = match request_started {
+            Some(started) => Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)
+                .checked_sub(started.elapsed())
+                .ok_or(RequestReadError::TimedOut)?,
+            None => idle_timeout,
+        };
+        if remaining.is_zero() {
+            return if request_started.is_none() {
+                Ok(None)
+            } else {
+                Err(RequestReadError::TimedOut)
+            };
+        }
+        client
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| RequestReadError::Io)?;
+
+        let read_limit = expected_length
+            .map(|length| length.saturating_sub(pending.len()).min(buffer.len()))
+            .unwrap_or(buffer.len());
+        match client.read(&mut buffer[..read_limit]) {
+            Ok(0) if pending.is_empty() => return Ok(None),
+            Ok(0) => return Err(RequestReadError::BadRequest),
+            Ok(bytes_read) => {
+                request_started.get_or_insert_with(Instant::now);
+                pending.extend_from_slice(&buffer[..bytes_read]);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::TimedOut
+                    || error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                return if request_started.is_none() {
+                    Ok(None)
+                } else {
+                    Err(RequestReadError::TimedOut)
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(RequestReadError::Io),
         }
     }
 }
@@ -3272,27 +4743,286 @@ fn write_all_timeout(client: &mut TcpStream, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Extracts the request body's declared length and transfer-encoding presence from headers.
+/// Determines the request body's framing from its headers.
 ///
 /// The byte slice must contain the header section without the terminating blank line.
 /// It is interpreted as UTF-8 and each field line after the request line must contain a
 /// colon separator. Header names are compared case-insensitively after trimming. At
-/// most one `Content-Length` field is accepted; its value must parse as `usize`. A
-/// non-empty `Transfer-Encoding` field is recorded so callers can reject transfer
-/// encodings that are not implemented. If no content length exists, the body length is
-/// treated as zero.
+/// most one `Content-Length` field is accepted; its value must parse as `usize`. The
+/// only supported transfer coding is `chunked`; it cannot be combined with a content
+/// length.
 ///
 /// The function does not read bytes from the socket and does not itself enforce the
 /// maximum body limit; callers apply that limit using the returned length.
 ///
 /// Internal examples:
-/// - A single `Content-Length: 12` returns `(12, false)`.
-/// - No Content-Length returns a body length of zero.
-/// - Duplicate Content-Length fields, invalid numbers, malformed lines, or non-UTF-8 headers fail.
-/// - A non-empty Transfer-Encoding field sets the boolean result to true.
-fn request_body_metadata(header: &[u8]) -> Result<(usize, bool), RequestReadError> {
+/// - A single `Content-Length: 12` selects length framing with 12 bytes.
+/// - No Content-Length selects zero-length framing.
+/// - `Transfer-Encoding: chunked` selects chunked framing.
+/// - Duplicate lengths, invalid numbers, malformed lines, or conflicting framing fail.
+fn static_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn fnv_etag(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{hash:016x}\"")
+}
+
+fn civil_from_unix_seconds(seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (seconds / 86_400) as i64;
+    let time = seconds % 86_400;
+    let hour = time / 3600;
+    let minute = (time % 3600) / 60;
+    let second = time % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year,
+        month as u32,
+        day as u32,
+        hour as u32,
+        minute as u32,
+        second as u32,
+    )
+}
+
+fn format_http_date(seconds: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix_seconds(seconds);
+    let unix_days = (seconds / 86_400) as i64;
+    let weekday =
+        ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][((unix_days % 7 + 7) % 7) as usize];
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{weekday}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        day,
+        month_name[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
+fn last_modified(metadata: &fs::Metadata) -> Option<String> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| format_http_date(duration.as_secs()))
+}
+
+fn safe_static_path(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.replace('\\', "/");
+    let mut candidate = root.to_path_buf();
+    for component in relative.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        match component {
+            "." => {}
+            ".." => return None,
+            _ => candidate.push(component),
+        }
+    }
+    Some(candidate)
+}
+
+fn parse_byte_range(value: &str, length: usize) -> Option<(usize, usize)> {
+    if length == 0 || value.contains(',') {
+        return None;
+    }
+    let value = value.strip_prefix("bytes=")?.trim();
+    let (start, end) = value.split_once('-')?;
+    if start.is_empty() {
+        let suffix = end.parse::<usize>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = length.saturating_sub(suffix);
+        return Some((start, length - 1));
+    }
+    let start = start.parse::<usize>().ok()?;
+    if !end.is_empty() {
+        let end = end.parse::<usize>().ok()?.min(length - 1);
+        if start <= end {
+            Some((start, end))
+        } else {
+            None
+        }
+    } else if start < length {
+        Some((start, length - 1))
+    } else {
+        None
+    }
+}
+
+fn if_none_match_matches(value: &str, etag: &str) -> bool {
+    value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate == etag
+    })
+}
+
+fn serve_static_request(request: &BlankReq, response: &mut BlankRes, root: &Path, relative: &str) {
+    let Some(mut path) = safe_static_path(root, relative) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+
+    let Ok(mut canonical_path) = fs::canonicalize(&path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    if !canonical_path.starts_with(&canonical_root) {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    }
+
+    let Ok(metadata) = fs::metadata(&canonical_path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    if metadata.is_dir() {
+        path = canonical_path.join("index.html");
+        canonical_path = match fs::canonicalize(&path) {
+            Ok(path) => path,
+            Err(_) => {
+                response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                return;
+            }
+        };
+        if !canonical_path.starts_with(&canonical_root) {
+            response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+            return;
+        }
+    }
+
+    let Ok(metadata) = fs::metadata(&canonical_path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    if !metadata.is_file() {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    }
+
+    let Ok(bytes) = fs::read(&canonical_path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    let etag = fnv_etag(&bytes);
+    if request
+        .header("If-None-Match")
+        .is_some_and(|value| if_none_match_matches(value, &etag))
+    {
+        response.status(HTTP_NOT_MODIFIED).text("");
+        response.set_header("ETag", etag);
+        if let Some(date) = last_modified(&metadata) {
+            response.set_header("Last-Modified", date);
+        }
+        return;
+    }
+
+    let modified = last_modified(&metadata);
+    if let (Some(expected), Some(actual)) =
+        (request.header("If-Modified-Since"), modified.as_deref())
+        && expected.trim() == actual
+    {
+        response.status(HTTP_NOT_MODIFIED).text("");
+        response.set_header("ETag", etag);
+        response.set_header("Last-Modified", actual);
+        return;
+    }
+
+    response
+        .status(HTTP_OK)
+        .binary(bytes.clone())
+        .content_type(static_mime_type(&canonical_path))
+        .set_header("ETag", etag)
+        .set_header("Accept-Ranges", "bytes");
+    if let Some(date) = modified {
+        response.set_header("Last-Modified", date);
+    }
+
+    if let Some(range) = request.header("Range") {
+        match parse_byte_range(range, bytes.len()) {
+            Some((start, end)) => {
+                response
+                    .status(HTTP_PARTIAL_CONTENT)
+                    .binary(bytes[start..=end].to_vec())
+                    .content_type(static_mime_type(&canonical_path))
+                    .set_header(
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", start, end, bytes.len()),
+                    );
+            }
+            None => {
+                response
+                    .status(HTTP_RANGE_NOT_SATISFIABLE)
+                    .set_header("Content-Range", format!("bytes */{}", bytes.len()))
+                    .text("Range Not Satisfiable");
+            }
+        }
+    }
+}
+
+fn request_body_metadata(header: &[u8]) -> Result<RequestBodyMetadata, RequestReadError> {
     let header_text = std::str::from_utf8(header).map_err(|_| RequestReadError::BadRequest)?;
     let mut content_length = None;
+    let mut transfer_encoding = None;
     let mut has_transfer_encoding = false;
 
     for line in header_text.lines().skip(1) {
@@ -3315,12 +5045,152 @@ fn request_body_metadata(header: &[u8]) -> Result<(usize, bool), RequestReadErro
             );
         }
 
-        if name.eq_ignore_ascii_case(HTTP_TRANSFER_ENCODING_HEADER) && !value.is_empty() {
+        if name.eq_ignore_ascii_case(HTTP_TRANSFER_ENCODING_HEADER) {
+            if has_transfer_encoding || value.is_empty() {
+                return Err(RequestReadError::BadRequest);
+            }
             has_transfer_encoding = true;
+            transfer_encoding = Some(value);
         }
     }
 
-    Ok((content_length.unwrap_or(0), has_transfer_encoding))
+    let framing = match transfer_encoding {
+        Some(_) if content_length.is_some() => return Err(RequestReadError::BadRequest),
+        Some(encoding) if encoding.eq_ignore_ascii_case("chunked") => RequestBodyFraming::Chunked,
+        Some(_) => return Err(RequestReadError::NotImplemented),
+        None => RequestBodyFraming::ContentLength(content_length.unwrap_or(0)),
+    };
+
+    Ok(RequestBodyMetadata { framing })
+}
+
+fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestReadError> {
+    let size = line.split(|byte| *byte == b';').next().unwrap_or_default();
+    if size.is_empty() || line.iter().any(|byte| *byte < 0x20 || *byte > 0x7e) {
+        return Err(RequestReadError::BadRequest);
+    }
+
+    let mut value = 0usize;
+    for digit in size {
+        let digit = match digit {
+            b'0'..=b'9' => usize::from(*digit - b'0'),
+            b'a'..=b'f' => usize::from(*digit - b'a' + 10),
+            b'A'..=b'F' => usize::from(*digit - b'A' + 10),
+            _ => return Err(RequestReadError::BadRequest),
+        };
+        value = value
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or(RequestReadError::BodyTooLarge)?;
+    }
+    if value > MAX_HTTP_BODY_SIZE {
+        return Err(RequestReadError::BodyTooLarge);
+    }
+    Ok(value)
+}
+
+fn scan_chunked_body(body: &[u8]) -> Result<Option<(usize, usize)>, RequestReadError> {
+    let mut cursor = 0usize;
+    let mut decoded_length = 0usize;
+    let max_encoded_length = MAX_HTTP_BODY_SIZE.saturating_add(MAX_HTTP_HEADER_SIZE);
+
+    loop {
+        let Some(line_length) = find_bytes(&body[cursor..], b"\r\n") else {
+            return if body.len().saturating_sub(cursor) > MAX_HTTP_HEADER_SIZE {
+                Err(RequestReadError::HeaderTooLarge)
+            } else {
+                Ok(None)
+            };
+        };
+        if line_length > MAX_HTTP_HEADER_SIZE {
+            return Err(RequestReadError::HeaderTooLarge);
+        }
+
+        let chunk_size = parse_chunk_size(&body[cursor..cursor + line_length])?;
+        cursor = cursor
+            .checked_add(line_length + 2)
+            .ok_or(RequestReadError::BadRequest)?;
+
+        if chunk_size == 0 {
+            let trailer_start = cursor;
+            loop {
+                let Some(trailer_length) = find_bytes(&body[cursor..], b"\r\n") else {
+                    return if body.len().saturating_sub(cursor) > MAX_HTTP_HEADER_SIZE {
+                        Err(RequestReadError::HeaderTooLarge)
+                    } else {
+                        Ok(None)
+                    };
+                };
+                if cursor
+                    .saturating_sub(trailer_start)
+                    .saturating_add(trailer_length + 2)
+                    > MAX_HTTP_HEADER_SIZE
+                {
+                    return Err(RequestReadError::HeaderTooLarge);
+                }
+                if trailer_length == 0 {
+                    return Ok(Some((cursor + 2, decoded_length)));
+                }
+
+                let trailer = std::str::from_utf8(&body[cursor..cursor + trailer_length])
+                    .map_err(|_| RequestReadError::BadRequest)?;
+                let Some((name, value)) = trailer.split_once(':') else {
+                    return Err(RequestReadError::BadRequest);
+                };
+                let name = name.trim();
+                let value = value.trim();
+                if !is_valid_header_name(name)
+                    || !is_valid_header_value(value)
+                    || name.eq_ignore_ascii_case(HTTP_CONTENT_LENGTH_HEADER)
+                    || name.eq_ignore_ascii_case(HTTP_TRANSFER_ENCODING_HEADER)
+                {
+                    return Err(RequestReadError::BadRequest);
+                }
+                cursor += trailer_length + 2;
+            }
+        }
+
+        decoded_length = decoded_length
+            .checked_add(chunk_size)
+            .filter(|length| *length <= MAX_HTTP_BODY_SIZE)
+            .ok_or(RequestReadError::BodyTooLarge)?;
+        let data_end = cursor
+            .checked_add(chunk_size)
+            .ok_or(RequestReadError::BodyTooLarge)?;
+        let chunk_end = data_end
+            .checked_add(2)
+            .ok_or(RequestReadError::BodyTooLarge)?;
+        if chunk_end > body.len() {
+            return Ok(None);
+        }
+        if &body[data_end..chunk_end] != b"\r\n" {
+            return Err(RequestReadError::BadRequest);
+        }
+        cursor = chunk_end;
+        if cursor > max_encoded_length {
+            return Err(RequestReadError::BodyTooLarge);
+        }
+    }
+}
+
+fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>, RequestReadError> {
+    let (encoded_length, decoded_length) =
+        scan_chunked_body(body)?.ok_or(RequestReadError::BadRequest)?;
+    let mut decoded = Vec::with_capacity(decoded_length);
+    let mut cursor = 0usize;
+    while cursor < encoded_length {
+        let line_length = find_bytes(&body[cursor..encoded_length], b"\r\n")
+            .ok_or(RequestReadError::BadRequest)?;
+        let chunk_size = parse_chunk_size(&body[cursor..cursor + line_length])?;
+        cursor += line_length + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        let data_end = cursor + chunk_size;
+        decoded.extend_from_slice(&body[cursor..data_end]);
+        cursor = data_end + 2;
+    }
+    Ok(decoded)
 }
 
 /// Finds the first start index of `needle` within `haystack`.
@@ -3354,10 +5224,39 @@ struct ParsedRequest {
     request: BlankReq,
 }
 
+fn request_is_persistent(request: &BlankReq) -> bool {
+    if request.headers.has_token(
+        request.backing.as_ref(),
+        HTTP_RESPONSE_CONNECTION,
+        HTTP_CONNECTION_CLOSE,
+    ) {
+        return false;
+    }
+    match request.version() {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => request.headers.has_token(
+            request.backing.as_ref(),
+            HTTP_RESPONSE_CONNECTION,
+            "keep-alive",
+        ),
+        _ => false,
+    }
+}
+
+fn reuse_request_buffer(backing: Arc<Vec<u8>>, request_length: usize) -> Vec<u8> {
+    match Arc::try_unwrap(backing) {
+        Ok(mut buffer) => {
+            buffer.drain(..request_length);
+            buffer
+        }
+        Err(backing) => backing[request_length..].to_vec(),
+    }
+}
+
 /// Validates and parses a complete HTTP request buffer into Blank's request model.
 ///
 /// The function expects the complete request bytes returned by `read_http_request`,
-/// including the request line, header terminator, and the declared body. It first
+/// including the request line, header terminator, and fully framed body. It first
 /// locates the header boundary and decodes only the header section as UTF-8. The
 /// request line must contain exactly three whitespace-separated parts: method, target,
 /// and HTTP version. The version must be in the supported-version list. Methods in the
@@ -3368,11 +5267,11 @@ struct ParsedRequest {
 /// Header lines must contain a name/value separator. Names are validated and
 /// lowercased, values are trimmed, and repeated names accumulate multiple values. The
 /// body framing metadata is checked again here so this parser remains guarded when
-/// called directly from tests or other internal code. The body must contain at least
-/// the declared Content-Length bytes and must not exceed the maximum body size.
+/// called directly from tests or other internal code. Length-framed bodies must contain
+/// their declared bytes, and decoded bodies must not exceed the maximum body size.
 ///
-/// After the raw body is sliced, the target is split into a path and an optional query
-/// string. Query data is parsed with the URL-encoded parser. Form data is parsed only
+/// After the body is ranged or decoded, the target is split into a path and an optional
+/// query string. Query data is parsed with the URL-encoded parser. Form data is parsed only
 /// when the first Content-Type value identifies URL-encoded form data or multipart
 /// form data. Other content types leave the form map empty. The result contains a
 /// `BlankReq` whose raw body, headers, route, query, and forms are consistent with the
@@ -3385,7 +5284,34 @@ struct ParsedRequest {
 /// - A valid `GET /items?page=2 HTTP/1.1` produces route `/items` and query key `page`.
 /// - A repeated header such as two `Accept` lines creates one lowercase key with two values.
 /// - A target not beginning with `/`, unsupported version, malformed header, or incomplete body is rejected.
+#[cfg(test)]
 fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
+    parse_http_request_backed(Arc::new(request.to_vec()), request.len())
+}
+
+fn request_line_ranges(line: &str) -> Option<[Range<usize>; 3]> {
+    let mut ranges = Vec::with_capacity(3);
+    let mut token_start = None;
+    for (index, character) in line
+        .char_indices()
+        .chain(std::iter::once((line.len(), ' ')))
+    {
+        if character.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                ranges.push(start..index);
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    ranges.try_into().ok()
+}
+
+fn parse_http_request_backed(
+    backing: Arc<Vec<u8>>,
+    request_length: usize,
+) -> Result<ParsedRequest, &'static str> {
+    let request = backing.get(..request_length).ok_or(HTTP_BAD_REQUEST)?;
     // Find the end of the HTTP headers.
     let Some(header_end) = find_bytes(request, HTTP_HEADER_END) else {
         return Err(HTTP_BAD_REQUEST);
@@ -3394,25 +5320,15 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
     // Convert the header bytes into text.
     let header_text = std::str::from_utf8(&request[..header_end]).map_err(|_| HTTP_BAD_REQUEST)?;
 
-    // Parse the request line and all following header lines.
-    let mut lines = header_text.lines();
-
     // The first line contains method, route, and version.
-    let Some(line) = lines.next() else {
+    let line_end = header_text.find('\n').unwrap_or(header_text.len());
+    let line = header_text[..line_end].trim_end_matches('\r');
+    let Some([method_range, target_range, version_range]) = request_line_ranges(line) else {
         return Err(HTTP_BAD_REQUEST);
     };
-
-    let mut parts = line.split_whitespace();
-
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(HTTP_BAD_REQUEST);
-    };
-
-    // A request line must contain exactly three parts.
-    if parts.next().is_some() {
-        return Err(HTTP_BAD_REQUEST);
-    }
+    let method = &line[method_range.clone()];
+    let target = &line[target_range.clone()];
+    let version = &line[version_range.clone()];
 
     // Check whether the HTTP version is supported.
     if !SUPPORTED_HTTP_VERSIONS.contains(&version) {
@@ -3434,87 +5350,101 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
         return Err(HTTP_BAD_REQUEST);
     }
 
-    // Store every request header, including repeated header names.
-    let mut headers: BlankHeaders = HashMap::new();
-
-    for line in lines {
+    let mut header_ranges = Vec::new();
+    let mut header_offset = if line_end < header_text.len() {
+        line_end + 1
+    } else {
+        header_text.len()
+    };
+    for line in header_text[header_offset..].split_inclusive('\n') {
+        let line_start = header_offset;
+        header_offset += line.len();
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         // Ignore empty lines inside the parsed header section.
         if line.trim().is_empty() {
             continue;
         }
 
         // Every header must contain a name and a value.
-        let Some((name, value)) = line.split_once(':') else {
+        let Some(colon) = line.find(':') else {
             return Err(HTTP_BAD_REQUEST);
         };
 
-        let name = name.trim();
-        let value = value.trim();
+        let name_raw = &line[..colon];
+        let value_raw = &line[colon + 1..];
+        let name = name_raw.trim();
+        let value = value_raw.trim();
 
         // Reject malformed header names and line breaks in values.
         if !is_valid_header_name(name) || !is_valid_header_value(value) {
             return Err(HTTP_BAD_REQUEST);
         }
 
-        headers
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .push(value.to_string());
+        let name_start = line_start + name_raw.len() - name_raw.trim_start().len();
+        let value_start = line_start + colon + 1 + value_raw.len() - value_raw.trim_start().len();
+        header_ranges.push(HeaderRange {
+            name: name_start..name_start + name.len(),
+            value: value_start..value_start + value.len(),
+        });
     }
 
     // The body length is checked again while parsing so this function
     // remains safe when it is called independently in tests.
-    let (content_length, has_transfer_encoding) =
-        request_body_metadata(&request[..header_end]).map_err(|error| error.response().0)?;
-
-    if has_transfer_encoding {
-        return Err(HTTP_NOT_IMPLEMENTED);
-    }
-
-    if content_length > MAX_HTTP_BODY_SIZE {
-        return Err(HTTP_PAYLOAD_TOO_LARGE);
-    }
-
+    let framing = request_body_metadata(&request[..header_end])
+        .map_err(|error| error.response().0)?
+        .framing;
     let body_start = header_end + HTTP_HEADER_END.len();
-    let body_end = body_start
-        .checked_add(content_length)
-        .ok_or(HTTP_BAD_REQUEST)?;
-
-    if request.len() < body_end {
-        return Err(HTTP_BAD_REQUEST);
-    }
-
-    let body = request[body_start..body_end].to_vec();
+    let body = match framing {
+        RequestBodyFraming::ContentLength(content_length) => {
+            if content_length > MAX_HTTP_BODY_SIZE {
+                return Err(HTTP_PAYLOAD_TOO_LARGE);
+            }
+            let body_end = body_start
+                .checked_add(content_length)
+                .ok_or(HTTP_BAD_REQUEST)?;
+            if request.len() < body_end {
+                return Err(HTTP_BAD_REQUEST);
+            }
+            RequestBytes::Backed(body_start..body_end)
+        }
+        RequestBodyFraming::Chunked => RequestBytes::Owned(
+            decode_chunked_body(&request[body_start..]).map_err(|error| error.response().0)?,
+        ),
+    };
+    let body_bytes = body.as_slice(Some(&backing));
 
     // The query string is not part of the route registry key.
     let (path, query_string) = target.split_once('?').unwrap_or((target, ""));
     let query = parse_urlencoded(query_string.as_bytes()).map_err(|_| HTTP_BAD_REQUEST)?;
+    let route_range = target_range.start..target_range.start + path.len();
 
     // Forms are parsed according to the request's content type.
     let mut forms = BlankForms::new();
+    let headers = RequestHeaders::backed(header_ranges);
 
-    if let Some(content_type) = headers
-        .get(HTTP_CONTENT_TYPE_HEADER)
-        .and_then(|values| values.first())
-    {
+    if let Some(content_type) = headers.first_value(Some(&backing), HTTP_CONTENT_TYPE_HEADER) {
         let media_type = content_type.split(';').next().unwrap_or("").trim();
 
         if media_type.eq_ignore_ascii_case(CONTENT_TYPE_FORM_URLENCODED) {
-            forms = parse_urlencoded(&body).map_err(|_| HTTP_BAD_REQUEST)?;
+            forms = parse_urlencoded(body_bytes).map_err(|_| HTTP_BAD_REQUEST)?;
         } else if media_type.eq_ignore_ascii_case(CONTENT_TYPE_MULTIPART_FORM_DATA) {
-            forms = parse_multipart_form(&body, content_type).map_err(|_| HTTP_BAD_REQUEST)?;
+            forms = parse_multipart_form(body_bytes, content_type).map_err(|_| HTTP_BAD_REQUEST)?;
         }
     }
 
     Ok(ParsedRequest {
         request: BlankReq {
-            method: method.to_string(),
-            route: path.to_string(),
-            version: version.to_string(),
+            method: RequestText::Backed(method_range),
+            route: RequestText::Backed(route_range),
+            params: HashMap::new(),
+            version: RequestText::Backed(version_range),
             headers,
             body,
+            backing: Some(backing),
             query,
             forms,
+            state: RequestState::default(),
         },
     })
 }
@@ -3616,7 +5546,7 @@ fn url_decode(input: &[u8]) -> Option<String> {
 /// - `b'0'` maps to `Some(0)` and `b'9'` maps to `Some(9)`.
 /// - `b'a'` and `b'F'` map to `Some(10)` and `Some(15)` respectively.
 /// - `b'G'` and punctuation return `None`.
-fn hex_value(byte: u8) -> Option<u8> {
+pub(crate) fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -3788,99 +5718,670 @@ fn disposition_parameter_exists(disposition: &str, key: &str) -> bool {
 /// Processes one accepted TCP connection from request read through response shutdown.
 ///
 /// Each connection runs on a worker thread created by `run_server`. The function first
-/// enables TCP_NODELAY and installs read/write timeouts, ignoring configuration errors
-/// for those socket options. It then reads one complete request. A client that closes
-/// without sending bytes ends the worker quietly; a read failure is mapped to a short
-/// HTTP error response, written with the bounded writer, and followed by socket
-/// shutdown.
+/// enables TCP_NODELAY and installs the write timeout, then reads requests until
+/// persistence is disabled, the idle timeout expires, a request fails, or the
+/// per-connection cap is reached. A client that closes without sending bytes ends the
+/// worker quietly; a read failure is mapped to a short HTTP error response.
 ///
 /// A successfully read buffer is parsed into `BlankReq`. On parse failure, the function
 /// chooses the standard short body for the corresponding status and serializes the
 /// error response. On parse success, it creates a default `BlankRes`, looks up the
 /// request path in the immutable route snapshot, and invokes the matching function
-/// pointer. If no route exists, it configures a 404 response. When the view returns,
-/// the response builder is serialized through `http_return!` and written to the client.
-/// The connection is shut down after the response whether the Write succeeds or fails.
-///
-/// Only one request is handled on this connection. This matches the serializer's
-/// `Connection: close` behavior and the request reader's handling of a single
-/// Content-Length-framed request.
+/// pointer. If no route exists, it configures a 404 response. The response advertises
+/// the matching connection policy; each request is dispatched before the next request
+/// is parsed, so pipelined requests retain response order.
 ///
 /// Internal examples:
 /// - A parsed request matching `/health` invokes the `/health` view with request and response references.
 /// - A syntactically valid request for an unregistered path receives a 404 response.
 /// - A malformed or oversized request is answered before any view is invoked.
-fn handle_connection(mut client: TcpStream, routes: Arc<HashMap<String, BlankView>>) {
+fn handle_connection(
+    mut client: TcpStream,
+    routes: Arc<Router>,
+    state: Option<SharedState>,
+    middleware: Arc<MiddlewareConfig>,
+) {
     // Let the operating system optimize small request/response exchanges.
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)));
     let _ = client.set_write_timeout(Some(Duration::from_millis(HTTP_WRITE_TIMEOUT_MS)));
 
-    // Read the HTTP request without polling or holding the listener thread.
-    let request = match read_http_request(&mut client) {
-        Ok(Some(request)) => request,
-        Ok(None) => return,
-        Err(error) => {
-            let (status, body) = error.response();
-            let response = http_return!(
-                status,
-                body.as_bytes(),
-                CONTENT_TYPE_TEXT,
-                &HashMap::<String, Vec<String>>::new()
-            );
-
-            let _ = write_all_timeout(&mut client, &response);
-            let _ = client.shutdown(Shutdown::Both);
-            return;
-        }
-    };
-
-    // Parse the request into Blank's request representation.
-    let response = match parse_http_request(&request) {
-        Ok(request) => {
-            // Create an output object for the selected view.
-            let mut out = BlankRes::new();
-
-            // Find the view registered for this route.
-            if let Some(view) = routes.get(&request.request.route) {
-                // Run the view with the complete request and mutable response.
-                view(&request.request, &mut out);
-            } else {
-                // The requested route does not exist.
-                out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+    let mut pending = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    for request_index in 0..HTTP_MAX_REQUESTS_PER_CONNECTION {
+        let request_length = match read_http_request_buffered(
+            &mut client,
+            &mut pending,
+            Duration::from_millis(HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS),
+        ) {
+            Ok(Some(length)) => length,
+            Ok(None) => break,
+            Err(error) => {
+                let (status, body) = error.response();
+                let response = http_return!(
+                    status,
+                    body.as_bytes(),
+                    CONTENT_TYPE_TEXT,
+                    &HashMap::<String, Vec<String>>::new(),
+                    true
+                );
+                let _ = write_all_timeout(&mut client, &response);
+                break;
             }
+        };
+        let backing = Arc::new(std::mem::take(&mut pending));
+        let is_head_request = backing[..request_length].starts_with(b"HEAD ");
 
-            // Convert the response builder into a valid HTTP response.
-            http_return!(
-                out.status,
-                out.body.content(),
-                out.response_content_type(),
-                &out.headers
-            )
-        }
-        Err(status) => {
-            // Keep error bodies short and readable for now.
-            let body = match status {
-                HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
-                HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
-                HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
-                HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
-                HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
-                _ => BODY_REQUEST_ERROR,
+        let (response, keep_alive, stream) =
+            match parse_http_request_backed(Arc::clone(&backing), request_length) {
+                Ok(mut request) => {
+                    request.request.state = RequestState(state.clone());
+                    let keep_alive = request_is_persistent(&request.request)
+                        && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
+
+                    let mut out = BlankRes::new();
+                    let groups = middleware.groups_for_path(request.request.route());
+                    let mut short_circuit = false;
+
+                    for hook in &middleware.before {
+                        if hook(&request.request, &mut out) {
+                            short_circuit = true;
+                            break;
+                        }
+                    }
+                    if !short_circuit {
+                        'groups: for group in &groups {
+                            for hook in &group.before {
+                                if hook(&request.request, &mut out) {
+                                    short_circuit = true;
+                                    break 'groups;
+                                }
+                            }
+                        }
+                    }
+
+                    if !short_circuit {
+                        match routes.resolve(request.request.route(), request.request.method()) {
+                            Ok(RouteMatch::View { view, params }) => {
+                                request.request.params = params;
+                                view(&request.request, &mut out);
+                            }
+                            Ok(RouteMatch::AsyncView { params, .. }) => {
+                                request.request.params = params;
+                                out.status(HTTP_NOT_IMPLEMENTED).text(BODY_NOT_IMPLEMENTED);
+                            }
+                            Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                                request.request.params = params;
+                                out.method_not_allowed()
+                                    .set_header("Allow", allowed.join(", "));
+                            }
+                            Ok(RouteMatch::NotFound) => {
+                                out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                            }
+                            Err(()) => {
+                                out.bad_request();
+                            }
+                        }
+                    }
+
+                    for group in groups.iter().rev() {
+                        for hook in &group.after {
+                            hook(&request.request, &mut out);
+                        }
+                    }
+                    for hook in &middleware.after {
+                        hook(&request.request, &mut out);
+                    }
+
+                    let connection = if keep_alive {
+                        "keep-alive"
+                    } else {
+                        HTTP_CONNECTION_CLOSE
+                    };
+                    let (response, stream) = serialize_response(&out, is_head_request, connection);
+                    (response, keep_alive, stream)
+                }
+                Err(status) => {
+                    let body = match status {
+                        HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                        HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                        HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                        HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                        HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                        _ => BODY_REQUEST_ERROR,
+                    };
+
+                    (
+                        http_return!(
+                            status,
+                            body.as_bytes(),
+                            CONTENT_TYPE_TEXT,
+                            &HashMap::<String, Vec<String>>::new(),
+                            !is_head_request
+                        ),
+                        false,
+                        None,
+                    )
+                }
             };
 
-            http_return!(
-                status,
-                body.as_bytes(),
-                CONTENT_TYPE_TEXT,
-                &HashMap::<String, Vec<String>>::new()
-            )
+        // A failed client write ends this connection worker.
+        if write_all_timeout(&mut client, &response).is_err() {
+            break;
         }
-    };
+        if let Some(stream) = stream
+            && write_chunked_stream_timeout(&mut client, &stream).is_err()
+        {
+            break;
+        }
+        if !keep_alive {
+            break;
+        }
+        pending = reuse_request_buffer(backing, request_length);
+    }
 
-    // Send the response. A failed client write simply ends this worker.
-    let _ = write_all_timeout(&mut client, &response);
     let _ = client.shutdown(Shutdown::Both);
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_connection_rt(
+    mut client: RuntimeTcpStream,
+    routes: Arc<Router>,
+    state: Option<SharedState>,
+    middleware: Arc<MiddlewareConfig>,
+    timers: TimerHandle,
+    _active: ActiveConnection,
+) {
+    let mut pending = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    for request_index in 0..HTTP_MAX_REQUESTS_PER_CONNECTION {
+        let request_length = match read_http_request_rt(
+            &mut client,
+            &timers,
+            &mut pending,
+            Duration::from_millis(HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS),
+        )
+        .await
+        {
+            Ok(Some(length)) => length,
+            Ok(None) => return,
+            Err(error) => {
+                let (status, body) = error.response();
+                let response = http_return!(
+                    status,
+                    body.as_bytes(),
+                    CONTENT_TYPE_TEXT,
+                    &HashMap::<String, Vec<String>>::new(),
+                    true
+                );
+                let write = client.write_all(&response);
+                let _ = timers
+                    .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                    .await;
+                return;
+            }
+        };
+        let backing = Arc::new(std::mem::take(&mut pending));
+        let is_head_request = backing[..request_length].starts_with(b"HEAD ");
+
+        let (response, keep_alive, stream) =
+            match parse_http_request_backed(Arc::clone(&backing), request_length) {
+                Ok(mut request) => {
+                    request.request.state = RequestState(state.clone());
+                    let keep_alive = request_is_persistent(&request.request)
+                        && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
+                    let mut out = BlankRes::new();
+                    let groups = middleware.groups_for_path(request.request.route());
+                    let mut short_circuit = false;
+
+                    for hook in &middleware.before {
+                        if hook(&request.request, &mut out) {
+                            short_circuit = true;
+                            break;
+                        }
+                    }
+                    if !short_circuit {
+                        'groups: for group in &groups {
+                            for hook in &group.before {
+                                if hook(&request.request, &mut out) {
+                                    short_circuit = true;
+                                    break 'groups;
+                                }
+                            }
+                        }
+                    }
+
+                    if !short_circuit {
+                        match routes.resolve(request.request.route(), request.request.method()) {
+                            Ok(RouteMatch::View { view, params }) => {
+                                request.request.params = params;
+                                view(&request.request, &mut out);
+                            }
+                            Ok(RouteMatch::AsyncView { view, params }) => {
+                                request.request.params = params;
+                                out = view(request.request.clone(), out).await;
+                            }
+                            Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                                request.request.params = params;
+                                out.method_not_allowed()
+                                    .set_header("Allow", allowed.join(", "));
+                            }
+                            Ok(RouteMatch::NotFound) => {
+                                out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                            }
+                            Err(()) => {
+                                out.bad_request();
+                            }
+                        }
+                    }
+
+                    for group in groups.iter().rev() {
+                        for hook in &group.after {
+                            hook(&request.request, &mut out);
+                        }
+                    }
+                    for hook in &middleware.after {
+                        hook(&request.request, &mut out);
+                    }
+
+                    let connection = if keep_alive {
+                        "keep-alive"
+                    } else {
+                        HTTP_CONNECTION_CLOSE
+                    };
+                    let (response, stream) = serialize_response(&out, is_head_request, connection);
+                    (response, keep_alive, stream)
+                }
+                Err(status) => {
+                    let body = match status {
+                        HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                        HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                        HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                        HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                        HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                        _ => BODY_REQUEST_ERROR,
+                    };
+                    (
+                        http_return!(
+                            status,
+                            body.as_bytes(),
+                            CONTENT_TYPE_TEXT,
+                            &HashMap::<String, Vec<String>>::new(),
+                            !is_head_request
+                        ),
+                        false,
+                        None,
+                    )
+                }
+            };
+
+        let write = client.write_all(&response);
+        if !matches!(
+            timers
+                .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                .await,
+            Ok(Ok(()))
+        ) {
+            return;
+        }
+        if let Some(stream) = stream
+            && write_chunked_stream_rt(&mut client, &timers, &stream)
+                .await
+                .is_err()
+        {
+            return;
+        }
+        if !keep_alive {
+            return;
+        }
+        pending = reuse_request_buffer(backing, request_length);
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn read_http_request_rt(
+    client: &mut RuntimeTcpStream,
+    timers: &TimerHandle,
+    pending: &mut Vec<u8>,
+    idle_timeout: Duration,
+) -> Result<Option<usize>, RequestReadError> {
+    let mut buffer = HTTP_BUFFER;
+    let mut request_started = (!pending.is_empty()).then(Instant::now);
+    let mut expected_length = None;
+    let mut chunked_body_start = None;
+    let mut framing_known = false;
+
+    loop {
+        if !framing_known {
+            if let Some(header_end) = find_bytes(pending, HTTP_HEADER_END) {
+                if header_end > MAX_HTTP_HEADER_SIZE {
+                    return Err(RequestReadError::HeaderTooLarge);
+                }
+                let body_start = header_end + HTTP_HEADER_END.len();
+                match request_body_metadata(&pending[..header_end])?.framing {
+                    RequestBodyFraming::ContentLength(content_length) => {
+                        if content_length > MAX_HTTP_BODY_SIZE {
+                            return Err(RequestReadError::BodyTooLarge);
+                        }
+                        expected_length = Some(
+                            body_start
+                                .checked_add(content_length)
+                                .ok_or(RequestReadError::BadRequest)?,
+                        );
+                    }
+                    RequestBodyFraming::Chunked => chunked_body_start = Some(body_start),
+                }
+                framing_known = true;
+            } else if pending.len() > MAX_HTTP_HEADER_SIZE {
+                return Err(RequestReadError::HeaderTooLarge);
+            }
+        }
+        if let Some(length) = expected_length
+            && pending.len() >= length
+        {
+            return Ok(Some(length));
+        }
+
+        if let Some(body_start) = chunked_body_start
+            && let Some((encoded_length, _)) = scan_chunked_body(&pending[body_start..])?
+        {
+            return Ok(Some(
+                body_start
+                    .checked_add(encoded_length)
+                    .ok_or(RequestReadError::BadRequest)?,
+            ));
+        }
+
+        let remaining = match request_started {
+            Some(started) => Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)
+                .checked_sub(started.elapsed())
+                .ok_or(RequestReadError::TimedOut)?,
+            None => idle_timeout,
+        };
+        if remaining.is_zero() {
+            return if request_started.is_none() {
+                Ok(None)
+            } else {
+                Err(RequestReadError::TimedOut)
+            };
+        }
+
+        let read_limit = expected_length
+            .map(|length| length.saturating_sub(pending.len()).min(buffer.len()))
+            .unwrap_or(buffer.len());
+        let read = client.read(&mut buffer[..read_limit]);
+        match timers.timeout(read, remaining).await {
+            Ok(Ok(0)) if pending.is_empty() => return Ok(None),
+            Ok(Ok(0)) => return Err(RequestReadError::BadRequest),
+            Ok(Ok(bytes_read)) => {
+                request_started.get_or_insert_with(Instant::now);
+                pending.extend_from_slice(&buffer[..bytes_read]);
+                continue;
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(_)) => return Err(RequestReadError::Io),
+            Err(TimeoutError::Elapsed) if request_started.is_none() => return Ok(None),
+            Err(TimeoutError::Elapsed) => return Err(RequestReadError::TimedOut),
+            Err(TimeoutError::Timer(_)) => return Err(RequestReadError::Io),
+        };
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_server_tests {
+    use super::*;
+    use crate::runtime::executor::{TaskJoinError, TaskJoinHandle};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct NotifyWake(mpsc::Sender<()>);
+
+    impl Wake for NotifyWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn wait_join<T>(join: TaskJoinHandle<T>) -> Result<T, TaskJoinError> {
+        let (sender, receiver) = mpsc::channel();
+        let waker = Waker::from(Arc::new(NotifyWake(sender)));
+        let mut context = Context::from_waker(&waker);
+        let mut join = Box::pin(join);
+        loop {
+            match Pin::new(&mut join).poll(&mut context) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => receiver
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("runtime task should wake its join handle"),
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_dispatches_async_and_synchronous_routes() {
+        async fn async_view(_: BlankReq, mut response: BlankRes) -> BlankRes {
+            response.text("async response");
+            response
+        }
+        fn sync_view(_: &BlankReq, response: &mut BlankRes) {
+            response.text("sync response");
+        }
+
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_method_async("/async", "GET", async_view)
+            .route_func("/sync", sync_view);
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        for (path, expected) in [("/async", "async response"), ("/sync", "sync response")] {
+            let mut client = TcpStream::connect(address).unwrap();
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let (stream, _) = executor.block_on(listener.accept()).unwrap();
+            let task = executor.spawn(handle_connection_rt(
+                stream,
+                Arc::clone(&routes),
+                app.state.clone(),
+                Arc::clone(&middleware),
+                timers.clone(),
+                ActiveConnection(Arc::new(AtomicUsize::new(1))),
+            ));
+
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.contains(expected));
+            assert_eq!(wait_join(task), Ok(()));
+        }
+    }
+
+    #[test]
+    fn runtime_server_decodes_chunked_request_bodies() {
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_func("/upload", |request, response: &mut BlankRes| {
+            response.text(request.body_text().unwrap());
+        });
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                  Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                  4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("Wikipedia"));
+        assert_eq!(wait_join(task), Ok(()));
+    }
+
+    #[test]
+    fn runtime_server_streams_response_chunks() {
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_func("/stream", |_, response: &mut BlankRes| {
+            response.stream([b"runtime ".to_vec(), b"stream".to_vec()]);
+        });
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let header_end = find_bytes(&response, HTTP_HEADER_END).unwrap();
+        let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+        assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(response.ends_with(b"8\r\nruntime \r\n6\r\nstream\r\n0\r\n\r\n"));
+        assert_eq!(wait_join(task), Ok(()));
+    }
+
+    #[test]
+    fn runtime_server_handles_pipelined_requests_in_order() {
+        fn first_view(_: &BlankReq, response: &mut BlankRes) {
+            response.text("first");
+        }
+        fn second_view(_: &BlankReq, response: &mut BlankRes) {
+            response.text("second");
+        }
+
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_func("/first", first_view)
+            .route_func("/second", second_view);
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+        let mut client = TcpStream::connect(address).unwrap();
+        write!(
+            client,
+            "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n\
+             GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert_eq!(response.matches("HTTP/1.1 200 OK").count(), 2);
+        assert!(response.contains("Connection: keep-alive\r\n"));
+        assert!(response.contains("Connection: close\r\n"));
+        assert!(response.find("first").unwrap() < response.find("second").unwrap());
+        assert_eq!(wait_join(task), Ok(()));
+    }
+
+    #[test]
+    fn executor_shutdown_cancels_an_in_flight_async_request() {
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started, started_receiver) = mpsc::channel();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let handler_dropped = Arc::clone(&dropped);
+        let mut app = Blank::new();
+        app.route_method_async("/pending", "GET", move |_, _| {
+            let started = started.clone();
+            let dropped = Arc::clone(&handler_dropped);
+            async move {
+                let _drop_flag = DropFlag(dropped);
+                started.send(()).unwrap();
+                std::future::pending::<BlankRes>().await
+            }
+        });
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            client,
+            "GET /pending HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        started_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("async route should begin before executor shutdown");
+        drop(executor);
+
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(wait_join(task), Err(TaskJoinError));
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(
+            response.is_empty(),
+            "cancelled request must not write a response"
+        );
+    }
 }
 
 /// Constructs a default-host `Blank` configuration from a TCP port value.
@@ -3907,7 +6408,7 @@ fn handle_connection(mut client: TcpStream, routes: Arc<HashMap<String, BlankVie
 impl From<Port> for Blank {
     /// Converts a port number into a new server configuration.
     ///
-    /// The resulting value uses the default host and an empty route map, just like
+    /// The resulting value uses the default host and an empty router, just like
     /// `Blank::new()` followed by `port(port)`. This is only a configuration
     /// conversion: it does not reserve the port or start a listener. The operating
     /// system checks the address when one of the serving methods is called.
@@ -3919,7 +6420,9 @@ impl From<Port> for Blank {
         Self {
             tcp_port: port,
             host: LOCALHOST.to_string(),
-            routes: HashMap::new(),
+            router: Router::default(),
+            state: None,
+            middleware: MiddlewareConfig::default(),
         }
     }
 }

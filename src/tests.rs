@@ -139,21 +139,25 @@ macro_rules! server_tests {
         $(,)?
     ) => {
         // imports
-        use std::collections::HashMap;
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
         use std::thread;
         use std::time::{Duration, Instant};
+        use std::fs;
+        use std::path::Path;
 
         // use super for crate imports and private server items
         use super::{
             find_bytes, hex_value, insert_form_value, is_valid_cookie_name,
             is_valid_cookie_value, is_valid_header_name, is_valid_header_value,
             loopback_address, normalize_route, parse_http_request, parse_multipart_form,
-            parse_urlencoded, read_http_request, reap_workers, request_body_metadata, url_decode,
+            parse_urlencoded, read_http_request, read_http_request_buffered, reap_workers,
+            request_body_metadata, url_decode,
+            scan_chunked_body, parse_byte_range, safe_static_path, static_mime_type,
             write_service_unavailable,
             Blank, BlankBody, BlankForms, BlankHTML, BlankJSON, BlankReq,
-            BlankRes, BlankServer, BlankText, BlankView, RequestReadError,
+            BlankRes, BlankServer, BlankText, BlankView, RequestBodyFraming,
+            RequestBodyMetadata, RequestReadError,
         };
         use super::{
             BlankError, CONTENT_TYPE_FORM_URLENCODED, CONTENT_TYPE_HTML, CONTENT_TYPE_JSON,
@@ -166,13 +170,54 @@ macro_rules! server_tests {
             HTTP_NOT_IMPLEMENTED, HTTP_OK, HTTP_PAYLOAD_TOO_LARGE, HTTP_REQUEST_TIMEOUT,
             HTTP_SERVICE_UNAVAILABLE, HTTP_TOO_MANY_REQUESTS, HTTP_UNAUTHORIZED,
             HTTP_VERSION_NOT_SUPPORTED, LOCALHOST, MAX_FORM_FIELDS, MAX_FORM_FIELD_SIZE,
-            MAX_HTTP_BODY_SIZE, MAX_HTTP_HEADER_SIZE, REAL_HTTP_METHODS,
+            MAX_HTTP_BODY_SIZE, MAX_HTTP_HEADER_SIZE, HTTP_MAX_REQUESTS_PER_CONNECTION, REAL_HTTP_METHODS,
             SUPPORTED_HTTP_METHODS, SUPPORTED_HTTP_VERSIONS
         };
+
+        fn request_with_close(request: &[u8]) -> Vec<u8> {
+            let Some(header_end) = find_bytes(request, b"\r\n\r\n") else {
+                return request.to_vec();
+            };
+            let has_connection_header = request[..header_end]
+                .split(|byte| *byte == b'\n')
+                .skip(1)
+                .any(|line| {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    line.iter()
+                        .position(|byte| *byte == b':')
+                        .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(b"connection"))
+                });
+            if has_connection_header {
+                return request.to_vec();
+            }
+
+            let mut closed_request = Vec::with_capacity(request.len() + 24);
+            closed_request.extend_from_slice(&request[..header_end]);
+            closed_request.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            closed_request.extend_from_slice(&request[header_end + 4..]);
+            closed_request
+        }
 
         // A simple route used by HTTP tests.
         fn test_view(_rq: &BlankReq, out: &mut BlankRes) {
             out.text("Blank test response");
+        }
+
+        fn method_echo_view(rq: &BlankReq, out: &mut BlankRes) {
+            out.text(rq.method());
+        }
+
+        fn get_head_view(_rq: &BlankReq, out: &mut BlankRes) {
+            out.text("get representation");
+        }
+
+        fn path_params_view(rq: &BlankReq, out: &mut BlankRes) {
+            out.text(format!(
+                "id={};path={};count={}",
+                rq.param("id").unwrap_or(""),
+                rq.param("path").unwrap_or(""),
+                rq.params().len()
+            ));
         }
 
         // A route used to test binary response bodies.
@@ -325,6 +370,7 @@ macro_rules! server_tests {
         }
 
         /// Shared function for running an HTTP test with a selected view.
+        #[allow(clippy::too_many_arguments)]
         fn run_http_test_with_view(
             // TCP port
             port: u16,
@@ -387,7 +433,7 @@ macro_rules! server_tests {
                 .unwrap();
 
             // Request an endpoint and read the response.
-            client.write_all(request).unwrap();
+            client.write_all(&request_with_close(request)).unwrap();
 
             if close_write {
                 let _ = client.shutdown(Shutdown::Write);
@@ -487,12 +533,38 @@ macro_rules! server_tests {
             client
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            client.write_all(request).unwrap();
+            client.write_all(&request_with_close(request)).unwrap();
 
             let mut response = Vec::new();
             client.read_to_end(&mut response).unwrap();
             let _ = client.shutdown(Shutdown::Both);
             response
+        }
+
+        fn read_http_response(reader: &mut BufReader<TcpStream>) -> String {
+            let mut response = Vec::new();
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                response.extend_from_slice(&line);
+                if line == b"\r\n" {
+                    break;
+                }
+            }
+
+            let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                .unwrap();
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            response.extend_from_slice(&body);
+            String::from_utf8(response).unwrap()
         }
 
         /// Starts a temporary server, sends one request, and returns raw response bytes.
@@ -514,30 +586,20 @@ macro_rules! server_tests {
         // Tests whether all constructors of Blank are working.
         #[test]
         fn blank_constructor_test() {
-            // test constructor new
-            assert_eq!(
-                Blank::new(),
-                Blank {
-                    tcp_port: DEFAULT_PORT,
-                    host: LOCALHOST.to_string(),
-                    routes: HashMap::new(),
-                }
-            );
+            let server = Blank::new();
+            assert_eq!(server.get_port(), DEFAULT_PORT);
+            assert_eq!(server.get_host(), LOCALHOST);
+            assert_eq!(server.route_count(), 0);
 
-            // test constructor from
-            assert_eq!(
-                Blank::from($some_random_port),
-                Blank {
-                    tcp_port: $some_random_port,
-                    host: LOCALHOST.to_string(),
-                    routes: HashMap::new(),
-                }
-            );
+            let converted = Blank::from($some_random_port);
+            assert_eq!(converted.get_port(), $some_random_port);
+            assert_eq!(converted.get_host(), LOCALHOST);
+            assert_eq!(converted.route_count(), 0);
 
-            // test constructor default
-            // should be same as new()
-            // new() is already tested
-            assert_eq!(Blank::default(), Blank::new());
+            let default = Blank::default();
+            assert_eq!(default.get_port(), server.get_port());
+            assert_eq!(default.get_host(), server.get_host());
+            assert_eq!(default.route_count(), server.route_count());
         }
 
         // Tests whether Blank's host and port configuration are working.
@@ -577,10 +639,288 @@ macro_rules! server_tests {
             assert!(!server.has_route("/health"));
             assert!(!server.remove_route("/health"));
 
+            server.get("/health", test_view).post("/health", test_view);
+            assert!(server.has_route("health"));
+            assert_eq!(server.route_count(), 2);
+            assert!(server.remove_route("/health"));
+            assert_eq!(server.route_count(), 0);
+
             // Clearing routes removes every registered route.
             server.route_func("one", test_view).route_func("two", test_view);
             assert_eq!(server.route_count(), 2);
             assert_eq!(server.clear_routes().route_count(), 0);
+        }
+
+        #[test]
+        fn server_method_routing_tests() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .get("/all", method_echo_view)
+                .post("/all", method_echo_view)
+                .put("/all", method_echo_view)
+                .patch("/all", method_echo_view)
+                .delete("/all", method_echo_view)
+                .head("/all", method_echo_view)
+                .options("/all", method_echo_view)
+                .get("/head-fallback", get_head_view)
+                .get("/sorted-allow", test_view)
+                .post("/sorted-allow", test_view)
+                .options("/sorted-allow", test_view)
+                .route_func("/fallback", test_view)
+                .route_func("/both", test_view)
+                .get("/both", method_echo_view);
+
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+                let request = format!(
+                    "{} /all HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    method
+                );
+                let response = send_raw_request(address, request.as_bytes());
+                let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+                let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+                let body = &response[header_end + 4..];
+                assert!(headers.starts_with("HTTP/1.1 200 OK"), "{method}: {headers}");
+                if method == "HEAD" {
+                    assert!(body.is_empty());
+                } else {
+                    assert_eq!(body, method.as_bytes());
+                }
+            }
+
+            let head = send_raw_request(
+                address,
+                b"HEAD /head-fallback HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let head_end = find_bytes(&head, b"\r\n\r\n").unwrap();
+            let head_headers = std::str::from_utf8(&head[..head_end]).unwrap();
+            assert!(head_headers.starts_with("HTTP/1.1 200 OK"));
+            assert!(
+                head_headers.contains(&format!(
+                    "Content-Length: {}",
+                    b"get representation".len()
+                ))
+            );
+            assert!(head[head_end + 4..].is_empty());
+
+            let mismatch = send_raw_request(
+                address,
+                b"PUT /sorted-allow HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let mismatch = String::from_utf8(mismatch).unwrap();
+            assert!(mismatch.starts_with("HTTP/1.1 405 Method Not Allowed"));
+            assert!(mismatch.contains("allow: GET, HEAD, OPTIONS, POST\r\n"));
+
+            let fallback = send_raw_request(
+                address,
+                b"DELETE /fallback HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let fallback = String::from_utf8(fallback).unwrap();
+            assert!(fallback.starts_with("HTTP/1.1 200 OK"));
+            assert!(fallback.ends_with("Blank test response"));
+
+            let specific = send_raw_request(
+                address,
+                b"GET /both HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(String::from_utf8(specific).unwrap().ends_with("GET"));
+
+            let fallback = send_raw_request(
+                address,
+                b"POST /both HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(
+                String::from_utf8(fallback)
+                    .unwrap()
+                    .ends_with("Blank test response")
+            );
+
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_path_parameter_and_wildcard_tests() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .get("/users/:id", path_params_view)
+                .get("/users/new", test_view)
+                .route_func("/files/*path", path_params_view);
+
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+
+            let static_route =
+                send_raw_request(address, b"GET /users/new HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let static_route = String::from_utf8(static_route).unwrap();
+            assert!(static_route.ends_with("Blank test response"));
+
+            let parameter = send_raw_request(
+                address,
+                b"GET /users/a%2Fb+q HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let parameter = String::from_utf8(parameter).unwrap();
+            assert!(parameter.ends_with("id=a/b+q;path=;count=1"));
+
+            let catch_all = send_raw_request(
+                address,
+                b"GET /files/a/b%20c HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let catch_all = String::from_utf8(catch_all).unwrap();
+            assert!(catch_all.ends_with("id=;path=a/b c;count=1"));
+
+            let malformed = send_raw_request(
+                address,
+                b"GET /users/%GG HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let malformed = String::from_utf8(malformed).unwrap();
+            assert!(malformed.starts_with("HTTP/1.1 400 Bad Request"));
+
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_capturing_handler_test() {
+            let greeting = String::from("captured handler state");
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).get(
+                "/capture",
+                move |_, response: &mut BlankRes| {
+                    response.text(greeting.clone());
+                },
+            );
+
+            let handle = server.serve_async().unwrap();
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /capture HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(String::from_utf8(response)
+                .unwrap()
+                .ends_with("captured handler state"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_typed_application_state_test() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .state(String::from("shared configuration"))
+                .get("/state", |request, response: &mut BlankRes| {
+                    let value = request.state::<String>().map_or("missing", String::as_str);
+                    let wrong_type_is_absent = request.state::<usize>().is_none();
+                    response.text(format!("{value};wrong-type={wrong_type_is_absent}"));
+                });
+
+            let handle = server.serve_async().unwrap();
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(String::from_utf8(response)
+                .unwrap()
+                .ends_with("shared configuration;wrong-type=true"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_middleware_short_circuit_test() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .before(|request, response| {
+                    if request.route() == "/blocked" {
+                        response.forbidden();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .after(|_, response| {
+                    response.set_header("X-After-Hook", "ran");
+                })
+                .get("/blocked", test_view);
+
+            let handle = server.serve_async().unwrap();
+            let response = String::from_utf8(send_raw_request(
+                handle.local_addr(),
+                b"GET /blocked HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ))
+            .unwrap();
+            assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+            assert!(response.contains("x-after-hook: ran\r\n"));
+            assert!(!response.ends_with("Blank test response"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_route_group_middleware_404_405_tests() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .before(|_, response| {
+                    response.set_header("X-Global-Before", "ran");
+                    false
+                })
+                .after(|_, response| {
+                    response.set_header("X-Global-After", "ran");
+                })
+                .group("/api", |group| {
+                    group
+                        .before(|_, response| {
+                            response.set_header("X-Group-Before", "ran");
+                            false
+                        })
+                        .after(|_, response| {
+                            response.set_header("X-Group-After", "ran");
+                        })
+                        .get("/users", test_view);
+                });
+
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+            for (method, path, status) in [
+                ("GET", "/api/users", "200 OK"),
+                ("POST", "/api/users", "405 Method Not Allowed"),
+                ("GET", "/api/missing", "404 Not Found"),
+            ] {
+                let request = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                );
+                let response =
+                    String::from_utf8(send_raw_request(address, request.as_bytes())).unwrap();
+                assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+                for header in [
+                    "x-global-before: ran\r\n",
+                    "x-group-before: ran\r\n",
+                    "x-group-after: ran\r\n",
+                    "x-global-after: ran\r\n",
+                ] {
+                    assert!(response.contains(header), "missing {header} in:\n{response}");
+                }
+            }
+
+            let outside = String::from_utf8(send_raw_request(
+                address,
+                b"GET /apix/missing HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ))
+            .unwrap();
+            assert!(outside.starts_with("HTTP/1.1 404 Not Found"));
+            assert!(outside.contains("x-global-before: ran\r\n"));
+            assert!(outside.contains("x-global-after: ran\r\n"));
+            assert!(!outside.contains("x-group-before: ran\r\n"));
+            assert!(!outside.contains("x-group-after: ran\r\n"));
+
+            handle.async_stop().unwrap();
         }
 
         // Tests whether BlankReq's default value and every accessor work.
@@ -590,6 +930,9 @@ macro_rules! server_tests {
 
             assert_eq!(request.method(), "");
             assert_eq!(request.route(), "");
+            assert_eq!(request.param("id"), None);
+            assert!(request.params().is_empty());
+            assert!(request.state::<String>().is_none());
             assert_eq!(request.version(), "");
             assert!(request.headers().is_empty());
             assert_eq!(request.header("host"), None);
@@ -717,6 +1060,44 @@ macro_rules! server_tests {
             // Invalid content types must not replace the previous value.
             response.content_type("text/plain\r\nInjected: true");
             assert_eq!(response.response_content_type(), "application/custom");
+
+            response.stream([b"first".to_vec(), Vec::new(), b"second".to_vec()]);
+            assert!(response.body().is_empty());
+            assert_eq!(response.response_content_type(), CONTENT_TYPE_OCTET_STREAM);
+            let BlankBody::Stream(stream) = &response.body else {
+                panic!("stream body should replace the previous binary body");
+            };
+            assert_eq!(stream.next_chunk(), Some(b"first".to_vec()));
+            assert_eq!(stream.next_chunk(), Some(Vec::new()));
+            assert_eq!(stream.next_chunk(), Some(b"second".to_vec()));
+            assert_eq!(stream.next_chunk(), None);
+        }
+
+        #[test]
+        fn blank_response_sse_encoding_tests() {
+            let mut response = BlankRes::new();
+            response.sse(["first\r\nsecond".to_string(), "third\r".to_string()]);
+
+            assert_eq!(
+                response.response_content_type(),
+                "text/event-stream; charset=utf-8"
+            );
+            assert_eq!(
+                response.headers.get("cache-control").unwrap(),
+                &["no-cache".to_string()]
+            );
+            let BlankBody::Stream(stream) = &response.body else {
+                panic!("SSE response should use the streaming body");
+            };
+            assert_eq!(
+                stream.next_chunk(),
+                Some(b"data: first\r\ndata: second\r\n\r\n".to_vec())
+            );
+            assert_eq!(
+                stream.next_chunk(),
+                Some(b"data: third\r\ndata: \r\n\r\n".to_vec())
+            );
+            assert_eq!(stream.next_chunk(), None);
         }
 
         // Tests whether every HTTP status builder and status code is available.
@@ -995,6 +1376,128 @@ macro_rules! server_tests {
 
         // Tests whether binary responses preserve every byte over TCP.
         #[test]
+        fn server_static_file_test() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("blank-static-{nonce}"));
+            fs::create_dir_all(root.join("nested")).unwrap();
+            fs::write(root.join("index.html"), b"<h1>Index</h1>").unwrap();
+            fs::write(root.join("nested/test.txt"), b"hello world").unwrap();
+
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .static_dir("/assets", &root);
+            let handle = server.serve_async().unwrap();
+
+            let full = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&full, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&full[..header_end]).unwrap();
+            assert!(headers.contains("Content-Type: text/plain; charset=utf-8"));
+            assert!(headers.contains("etag: \""));
+            assert!(headers.contains("accept-ranges: bytes"));
+            assert_eq!(&full[header_end + 4..], b"hello world");
+
+            let etag_line = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
+                .unwrap();
+            let etag = etag_line.split_once(':').unwrap().1.trim();
+
+            let conditional = send_raw_request(
+                handle.local_addr(),
+                format!(
+                    "GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            assert!(conditional.starts_with(b"HTTP/1.1 304 Not Modified\r\n"));
+            assert_eq!(&conditional[find_bytes(&conditional, b"\r\n\r\n").unwrap() + 4..], b"");
+
+            let index = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(index.ends_with(b"<h1>Index</h1>"));
+
+            let head = send_raw_request(
+                handle.local_addr(),
+                b"HEAD /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let head_end = find_bytes(&head, b"\r\n\r\n").unwrap();
+            assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(&head[head_end + 4..], b"");
+
+            let range = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=6-10\r\n\r\n",
+            );
+            let range_end = find_bytes(&range, b"\r\n\r\n").unwrap();
+            let range_headers = std::str::from_utf8(&range[..range_end]).unwrap();
+            assert!(range_headers.contains("HTTP/1.1 206 Partial Content"));
+            assert!(range_headers.contains("content-range: bytes 6-10/11"));
+            assert_eq!(&range[range_end + 4..], b"world");
+
+            let unsatisfied = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-\r\n\r\n",
+            );
+            assert!(unsatisfied.starts_with(b"HTTP/1.1 416 Range Not Satisfiable\r\n"));
+
+            let traversal = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/../Cargo.toml HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(traversal.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+
+            #[cfg(unix)]
+            {
+                let outside = root.with_file_name(format!(
+                    "{}-outside",
+                    root.file_name().unwrap().to_string_lossy()
+                ));
+                fs::write(&outside, b"outside").unwrap();
+                std::os::unix::fs::symlink(&outside, root.join("nested/link.txt")).unwrap();
+                let escaped = send_raw_request(
+                    handle.local_addr(),
+                    b"GET /assets/nested/link.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                );
+                assert!(escaped.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+                fs::remove_file(outside).unwrap();
+            }
+
+            handle.async_stop().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn static_file_helper_tests() {
+            assert_eq!(static_mime_type(Path::new("style.css")), "text/css; charset=utf-8");
+            assert_eq!(static_mime_type(Path::new("image.PNG")), "image/png");
+            assert_eq!(parse_byte_range("bytes=2-5", 10), Some((2, 5)));
+            assert_eq!(parse_byte_range("bytes=8-", 10), Some((8, 9)));
+            assert_eq!(parse_byte_range("bytes=-3", 10), Some((7, 9)));
+            assert_eq!(parse_byte_range("bytes=10-", 10), None);
+            assert_eq!(parse_byte_range("bytes=5-2", 10), None);
+
+            let root = std::env::temp_dir().join(format!(
+                "blank-static-safe-{}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&root);
+            assert!(safe_static_path(&root, "sub/file.txt").is_some());
+            assert!(safe_static_path(&root, "../Cargo.toml").is_none());
+            assert!(safe_static_path(&root, "..\\Cargo.toml").is_none());
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
         fn server_binary_response_test() {
             let response = run_http_bytes_test(
                 b"GET /binary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -1011,6 +1514,60 @@ macro_rules! server_tests {
             assert!(headers.contains("Content-Type: application/octet-stream"));
             assert!(headers.contains("Connection: close"));
             assert_eq!(body, &[0x00, 0x7f, 0x80, 0xff]);
+        }
+
+        #[test]
+        fn server_streams_response_chunks_and_strips_head_body() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).get("/stream", |_, response| {
+                response.stream([b"Hello".to_vec(), Vec::new(), b" world".to_vec()]);
+            });
+            let handle = server.serve_async().unwrap();
+
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(!headers.contains("Content-Length:"));
+            assert_eq!(
+                &response[header_end + 4..],
+                b"5\r\nHello\r\n6\r\n world\r\n0\r\n\r\n"
+            );
+
+            let head_response = send_raw_request(
+                handle.local_addr(),
+                b"HEAD /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&head_response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&head_response[..header_end]).unwrap();
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(head_response.ends_with(b"\r\n\r\n"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_sse_helper_sends_event_stream_headers_and_frames() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).get("/events", |_, response| {
+                response.sse(["one".to_string(), "two".to_string()]);
+            });
+            let handle = server.serve_async().unwrap();
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            assert!(headers.contains("Content-Type: text/event-stream; charset=utf-8\r\n"));
+            assert!(headers.contains("cache-control: no-cache"));
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(response.ends_with(
+                b"d\r\ndata: one\r\n\r\n\r\nd\r\ndata: two\r\n\r\n\r\n0\r\n\r\n"
+            ));
+            handle.async_stop().unwrap();
         }
 
         // Tests whether custom response headers and cookies are serialized correctly.
@@ -1156,12 +1713,11 @@ macro_rules! server_tests {
         );
 
         // Tests whether registered HTTP methods that Blank does not implement return 501.
-        // POST is now supported, so PUT is used here instead.
         $crate::http_test_case!(
             server_method_not_implemented_test,
             0,
             $some_random_deadline,
-            b"PUT / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"CONNECT / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             HTTP_NOT_IMPLEMENTED,
             "Not Implemented",
         );
@@ -1296,7 +1852,7 @@ macro_rules! server_tests {
             server_transfer_encoding_not_implemented_test,
             0,
             $some_random_deadline,
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
             HTTP_NOT_IMPLEMENTED,
             "Transfer encoding not supported",
         );
@@ -1413,7 +1969,9 @@ macro_rules! server_tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             client
-                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .write_all(
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
                 .unwrap();
 
             let mut response = String::new();
@@ -1460,7 +2018,9 @@ macro_rules! server_tests {
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     client
-                        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .write_all(
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
                         .unwrap();
 
                     let mut response = String::new();
@@ -1474,6 +2034,182 @@ macro_rules! server_tests {
                 client.join().unwrap();
             }
 
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_keep_alive_handles_pipelined_requests_in_order() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .route_func("/first", test_view)
+                .route_func("/second", replacement_view);
+            let handle = server.serve_async().unwrap();
+
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                      GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+
+            let first = read_http_response(&mut client);
+            assert!(first.contains("Connection: keep-alive\r\n"));
+            assert!(first.ends_with("Blank test response"));
+            let second = read_http_response(&mut client);
+            assert!(second.contains("Connection: close\r\n"));
+            assert!(second.ends_with("Replacement response"));
+
+            let mut trailing = Vec::new();
+            client.read_to_end(&mut trailing).unwrap();
+            assert!(trailing.is_empty());
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_reuses_pipelined_bytes_when_a_request_clone_is_retained() {
+            let (retained_sender, retained_receiver) = std::sync::mpsc::channel();
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .route_func("/copy", move |request, response: &mut BlankRes| {
+                    retained_sender.send(request.clone()).unwrap();
+                    response.text(request.route());
+                })
+                .route_func("/next", replacement_view);
+            let handle = server.serve_async().unwrap();
+
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"GET /copy HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                      GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+
+            let first = read_http_response(&mut client);
+            assert!(first.ends_with("/copy"));
+            let retained = retained_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(retained.route(), "/copy");
+            let second = read_http_response(&mut client);
+            assert!(second.ends_with("Replacement response"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_decodes_chunked_request_bodies() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .route_func("/upload", |request, response: &mut BlankRes| {
+                    response.text(request.body_text().unwrap());
+                })
+                .route_func("/next", replacement_view);
+            let handle = server.serve_async().unwrap();
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n\
+                      GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            assert!(read_http_response(&mut client).ends_with("Wikipedia"));
+            assert!(read_http_response(&mut client).ends_with("Replacement response"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_http_10_keep_alive_requires_explicit_opt_in() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).route_func("/", test_view);
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+
+            let mut client = BufReader::new(TcpStream::connect(address).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let response = read_http_response(&mut client);
+            assert!(response.contains("Connection: close\r\n"));
+            let mut trailing = Vec::new();
+            client.read_to_end(&mut trailing).unwrap();
+
+            let mut client = BufReader::new(TcpStream::connect(address).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            assert!(read_http_response(&mut client).contains("Connection: keep-alive\r\n"));
+            client
+                .get_ref()
+                .write_all(
+                    b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            assert!(read_http_response(&mut client).contains("Connection: close\r\n"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_closes_after_the_per_connection_request_limit() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).route_func("/", test_view);
+            let handle = server.serve_async().unwrap();
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let requests = (0..HTTP_MAX_REQUESTS_PER_CONNECTION)
+                .map(|_| "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .collect::<String>();
+            client.get_ref().write_all(requests.as_bytes()).unwrap();
+
+            for index in 0..HTTP_MAX_REQUESTS_PER_CONNECTION {
+                let response = read_http_response(&mut client);
+                let expected_connection = if index + 1 == HTTP_MAX_REQUESTS_PER_CONNECTION {
+                    "Connection: close\r\n"
+                } else {
+                    "Connection: keep-alive\r\n"
+                };
+                assert!(response.contains(expected_connection));
+            }
+
+            let mut trailing = Vec::new();
+            client.read_to_end(&mut trailing).unwrap();
+            assert!(trailing.is_empty());
             handle.async_stop().unwrap();
         }
 
@@ -1572,17 +2308,21 @@ macro_rules! server_tests {
             );
         }
 
-        // Tests Content-Length and Transfer-Encoding parsing.
+        // Tests request-body framing and transfer-encoding validation.
         #[test]
         fn request_body_metadata_tests() {
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nContent-Length: 12\r\n"),
-                Ok((12, false))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(12)
+                })
+            );
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\ncontent-length: 0\r\n"),
-                Ok((0, false))
-            ));
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(0)
+                })
+            );
             assert!(matches!(
                 request_body_metadata(
                     b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n"
@@ -1597,35 +2337,49 @@ macro_rules! server_tests {
                 request_body_metadata(b"POST / HTTP/1.1\r\nContent-Length: abc\r\n"),
                 Err(RequestReadError::BadRequest)
             ));
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n"),
-                Ok((0, true))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::Chunked
+                })
+            );
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nTransfer-Encoding:\r\n"),
-                Ok((0, false))
-            ));
+                Err(RequestReadError::BadRequest)
+            );
+            assert_eq!(
+                request_body_metadata(
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n"
+                ),
+                Err(RequestReadError::NotImplemented)
+            );
         }
 
         // Tests Content-Length parsing at numeric and protocol boundaries.
         #[test]
         fn request_body_metadata_boundary_tests() {
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(b"GET / HTTP/1.1\r\n"),
-                Ok((0, false))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(0)
+                })
+            );
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nContent-Length:  42  \r\n"),
-                Ok((42, false))
-            ));
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(42)
+                })
+            );
 
             // The largest usize is valid as a parsed number, even though the
             // request reader will reject it as larger than Blank's body limit.
             let largest = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n", usize::MAX);
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(largest.as_bytes()),
-                Ok((length, false)) if length == usize::MAX
-            ));
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(usize::MAX)
+                })
+            );
 
             // A value larger than usize cannot be represented.
             let overflow = format!("POST / HTTP/1.1\r\nContent-Length: {}0\r\n", usize::MAX);
@@ -1634,17 +2388,68 @@ macro_rules! server_tests {
                 Err(RequestReadError::BadRequest)
             ));
 
-            // Transfer-Encoding is recognized regardless of header casing.
-            assert!(matches!(
+            // Transfer-Encoding is recognized regardless of header casing, but cannot
+            // be combined with Content-Length.
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n"),
-                Ok((0, true))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::Chunked
+                })
+            );
+            assert_eq!(
                 request_body_metadata(
                     b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n"
                 ),
-                Ok((1, true))
-            ));
+                Err(RequestReadError::BadRequest)
+            );
+        }
+
+        #[test]
+        fn chunked_body_parser_tests() {
+            let framed = b"4;source=test\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: ok\r\n\r\n";
+            for end in 0..framed.len() {
+                assert_eq!(
+                    scan_chunked_body(&framed[..end]),
+                    Ok(None),
+                    "prefix of length {end} must remain incomplete"
+                );
+            }
+            assert_eq!(scan_chunked_body(framed), Ok(Some((framed.len(), 9))));
+
+            let request = parse_request(
+                b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  4;source=test\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: ok\r\n\r\n",
+            )
+            .unwrap();
+            assert_eq!(request.body(), b"Wikipedia");
+
+            for body in [
+                &b"Z\r\nbad\r\n0\r\n\r\n"[..],
+                &b"3\r\nab\r\n0\r\n\r\n"[..],
+                &b"1\r\naXX0\r\n\r\n"[..],
+                &b"0\r\nContent-Length: 1\r\n\r\n"[..],
+            ] {
+                let mut request =
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                request.extend_from_slice(body);
+                assert_eq!(parse_request(&request), Err(HTTP_BAD_REQUEST));
+            }
+
+            let oversized = format!("{:x}\r\n", MAX_HTTP_BODY_SIZE + 1);
+            let mut request = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+            request.extend_from_slice(oversized.as_bytes());
+            assert_eq!(parse_request(&request), Err(HTTP_PAYLOAD_TOO_LARGE));
+
+            let large_body = vec![b'x'; MAX_HTTP_HEADER_SIZE + 1];
+            let mut request = format!(
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                large_body.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(&large_body);
+            request.extend_from_slice(b"\r\n0\r\nX-Checksum: ok\r\n\r\n");
+            assert_eq!(parse_request(&request).unwrap().body(), large_body);
         }
 
         // Tests the exact accepted and rejected request-body size boundaries.
@@ -1820,7 +2625,7 @@ macro_rules! server_tests {
             let mut writer = TcpStream::connect(address).unwrap();
             let (mut reader, _) = listener.accept().unwrap();
             writer
-                .write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
                 .unwrap();
             assert!(matches!(
                 read_http_request(&mut reader),
@@ -1841,6 +2646,23 @@ macro_rules! server_tests {
                 read_http_request(&mut reader),
                 Err(RequestReadError::BodyTooLarge)
             ));
+        }
+
+        #[test]
+        fn request_reader_idle_timeout_closes_without_an_error() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut reader, _) = listener.accept().unwrap();
+            let started = Instant::now();
+            let result = read_http_request_buffered(
+                &mut reader,
+                &mut Vec::new(),
+                Duration::from_millis(20),
+            );
+
+            assert!(matches!(result, Ok(None)));
+            assert!(started.elapsed() >= Duration::from_millis(20));
+            drop(writer);
         }
 
         // Tests URL decoding, hexadecimal parsing, and URL-encoded field handling.

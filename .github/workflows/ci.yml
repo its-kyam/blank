@@ -36,12 +36,10 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Format Check
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Linter check
-        # Temporarily allow the two existing warnings.
-        # All other warnings are treated as errors.
-        run: cargo clippy -- -D warnings -A unused_must_use -A clippy::manual_noop_waker
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   # 2. Cross-platform testing
   matrix-test:
@@ -71,10 +69,10 @@ jobs:
           key: ${{ matrix.os }}
 
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --workspace --all-features --verbose
 
       - name: Run Tests
-        run: cargo test --verbose
+        run: cargo test --workspace --all-features --verbose
 
   # 3. Security audit for vulnerable crate dependencies
   security-audit:
