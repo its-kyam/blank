@@ -175,6 +175,14 @@ macro_rules! server_tests {
             out.text("Blank test response");
         }
 
+        fn method_echo_view(rq: &BlankReq, out: &mut BlankRes) {
+            out.text(rq.method());
+        }
+
+        fn get_head_view(_rq: &BlankReq, out: &mut BlankRes) {
+            out.text("get representation");
+        }
+
         // A route used to test binary response bodies.
         fn binary_view(_rq: &BlankReq, out: &mut BlankRes) {
             out.binary(vec![0x00, 0x7f, 0x80, 0xff]);
@@ -522,6 +530,7 @@ macro_rules! server_tests {
                     tcp_port: DEFAULT_PORT,
                     host: LOCALHOST.to_string(),
                     routes: HashMap::new(),
+                    method_routes: HashMap::new(),
                 }
             );
 
@@ -532,6 +541,7 @@ macro_rules! server_tests {
                     tcp_port: $some_random_port,
                     host: LOCALHOST.to_string(),
                     routes: HashMap::new(),
+                    method_routes: HashMap::new(),
                 }
             );
 
@@ -578,10 +588,107 @@ macro_rules! server_tests {
             assert!(!server.has_route("/health"));
             assert!(!server.remove_route("/health"));
 
+            server.get("/health", test_view).post("/health", test_view);
+            assert!(server.has_route("health"));
+            assert_eq!(server.route_count(), 2);
+            assert!(server.remove_route("/health"));
+            assert_eq!(server.route_count(), 0);
+
             // Clearing routes removes every registered route.
             server.route_func("one", test_view).route_func("two", test_view);
             assert_eq!(server.route_count(), 2);
             assert_eq!(server.clear_routes().route_count(), 0);
+        }
+
+        #[test]
+        fn server_method_routing_tests() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .get("/all", method_echo_view)
+                .post("/all", method_echo_view)
+                .put("/all", method_echo_view)
+                .patch("/all", method_echo_view)
+                .delete("/all", method_echo_view)
+                .head("/all", method_echo_view)
+                .options("/all", method_echo_view)
+                .get("/head-fallback", get_head_view)
+                .get("/sorted-allow", test_view)
+                .post("/sorted-allow", test_view)
+                .options("/sorted-allow", test_view)
+                .route_func("/fallback", test_view)
+                .route_func("/both", test_view)
+                .get("/both", method_echo_view);
+
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+                let request = format!(
+                    "{} /all HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    method
+                );
+                let response = send_raw_request(address, request.as_bytes());
+                let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+                let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+                let body = &response[header_end + 4..];
+                assert!(headers.starts_with("HTTP/1.1 200 OK"), "{method}: {headers}");
+                if method == "HEAD" {
+                    assert!(body.is_empty());
+                } else {
+                    assert_eq!(body, method.as_bytes());
+                }
+            }
+
+            let head = send_raw_request(
+                address,
+                b"HEAD /head-fallback HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let head_end = find_bytes(&head, b"\r\n\r\n").unwrap();
+            let head_headers = std::str::from_utf8(&head[..head_end]).unwrap();
+            assert!(head_headers.starts_with("HTTP/1.1 200 OK"));
+            assert!(
+                head_headers.contains(&format!(
+                    "Content-Length: {}",
+                    b"get representation".len()
+                ))
+            );
+            assert!(head[head_end + 4..].is_empty());
+
+            let mismatch = send_raw_request(
+                address,
+                b"PUT /sorted-allow HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let mismatch = String::from_utf8(mismatch).unwrap();
+            assert!(mismatch.starts_with("HTTP/1.1 405 Method Not Allowed"));
+            assert!(mismatch.contains("allow: GET, HEAD, OPTIONS, POST\r\n"));
+
+            let fallback = send_raw_request(
+                address,
+                b"DELETE /fallback HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let fallback = String::from_utf8(fallback).unwrap();
+            assert!(fallback.starts_with("HTTP/1.1 200 OK"));
+            assert!(fallback.ends_with("Blank test response"));
+
+            let specific = send_raw_request(
+                address,
+                b"GET /both HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(String::from_utf8(specific).unwrap().ends_with("GET"));
+
+            let fallback = send_raw_request(
+                address,
+                b"POST /both HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(
+                String::from_utf8(fallback)
+                    .unwrap()
+                    .ends_with("Blank test response")
+            );
+
+            handle.async_stop().unwrap();
         }
 
         // Tests whether BlankReq's default value and every accessor work.
@@ -1157,12 +1264,11 @@ macro_rules! server_tests {
         );
 
         // Tests whether registered HTTP methods that Blank does not implement return 501.
-        // POST is now supported, so PUT is used here instead.
         $crate::http_test_case!(
             server_method_not_implemented_test,
             0,
             $some_random_deadline,
-            b"PUT / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            b"CONNECT / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
             HTTP_NOT_IMPLEMENTED,
             "Not Implemented",
         );

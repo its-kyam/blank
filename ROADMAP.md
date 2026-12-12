@@ -22,7 +22,7 @@ only after all their steps are green.
 
 ## Milestone 2: Routing and handler DX
 
-- [ ] Add method-aware `get`, `post`, `put`, `patch`, `delete`, `head`, and `options`
+- [x] Add method-aware `get`, `post`, `put`, `patch`, `delete`, `head`, and `options`
   route builders; preserve `route_func` as the any-method fallback. Return 405 with a
   sorted `Allow` header on method mismatch and support HEAD via GET with no body.
 - [ ] Add a segment trie for static paths, `:param` segments, and `*catch-all`
@@ -163,3 +163,6 @@ only after all their steps are green.
 - The workspace and core feature flags are dependency-free scaffolding. Re-exporting
   optional crates from `blank-web` requires Cargo dependencies, so that part is
   deferred while the explicit no-dependencies constraint remains in force.
+- Method-specific handlers take precedence over `route_func` fallbacks. `Allow` includes
+  implicit HEAD when GET exists and is sorted lexicographically; route counts count
+  registered handlers, not unique paths.

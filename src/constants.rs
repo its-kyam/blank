@@ -564,17 +564,91 @@ pub const HTTP_METHOD_GET: &str = "GET";
 /// protocol version, or request body.
 pub const HTTP_METHOD_POST: &str = "POST";
 
+/// The HTTP method token for the PUT method.
+///
+/// PUT is supported by Blank's request parser and can be registered with
+/// [`Blank::put`](crate::server::Blank::put).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_PUT;
+/// assert_eq!(HTTP_METHOD_PUT, "PUT");
+/// ```
+pub const HTTP_METHOD_PUT: &str = "PUT";
+
+/// The HTTP method token for the PATCH method.
+///
+/// PATCH is supported by Blank's request parser and can be registered with
+/// [`Blank::patch`](crate::server::Blank::patch).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_PATCH;
+/// assert_eq!(HTTP_METHOD_PATCH, "PATCH");
+/// ```
+pub const HTTP_METHOD_PATCH: &str = "PATCH";
+
+/// The HTTP method token for the DELETE method.
+///
+/// DELETE is supported by Blank's request parser and can be registered with
+/// [`Blank::delete`](crate::server::Blank::delete).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_DELETE;
+/// assert_eq!(HTTP_METHOD_DELETE, "DELETE");
+/// ```
+pub const HTTP_METHOD_DELETE: &str = "DELETE";
+
+/// The HTTP method token for the HEAD method.
+///
+/// HEAD is supported by Blank's request parser and can be registered with
+/// [`Blank::head`](crate::server::Blank::head). When no explicit HEAD route exists,
+/// a GET handler handles the request and its response body is omitted.
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_HEAD;
+/// assert_eq!(HTTP_METHOD_HEAD, "HEAD");
+/// ```
+pub const HTTP_METHOD_HEAD: &str = "HEAD";
+
+/// The HTTP method token for the OPTIONS method.
+///
+/// OPTIONS is supported by Blank's request parser and can be registered with
+/// [`Blank::options`](crate::server::Blank::options).
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::constants::HTTP_METHOD_OPTIONS;
+/// assert_eq!(HTTP_METHOD_OPTIONS, "OPTIONS");
+/// ```
+pub const HTTP_METHOD_OPTIONS: &str = "OPTIONS";
+
 /// The set of HTTP method tokens currently supported by Blank's request handling.
 ///
-/// The slice contains [`HTTP_METHOD_GET`] and [`HTTP_METHOD_POST`]. A method's presence in
-/// this list means that Blank currently recognizes it as a supported request method; it does
-/// not describe every method registered by the HTTP ecosystem. The broader registered-method
+/// It contains GET, POST, PUT, PATCH, DELETE, HEAD, and OPTIONS. A method's presence in
+/// this list means that Blank recognizes it as a supported request method; it does not
+/// describe every method registered by the HTTP ecosystem. The broader registered-method
 /// list is [`REAL_HTTP_METHODS`].
 ///
 /// This distinction is important when classifying an incoming method: a method can be a
 /// registered HTTP method without being implemented by Blank. The list is a slice of string
 /// references so the method tokens can be compared without allocating new strings.
-pub const SUPPORTED_HTTP_METHODS: &[&str] = &[HTTP_METHOD_GET, HTTP_METHOD_POST];
+pub const SUPPORTED_HTTP_METHODS: &[&str] = &[
+    HTTP_METHOD_GET,
+    HTTP_METHOD_POST,
+    HTTP_METHOD_PUT,
+    HTTP_METHOD_PATCH,
+    HTTP_METHOD_DELETE,
+    HTTP_METHOD_HEAD,
+    HTTP_METHOD_OPTIONS,
+];
 
 /// The collection of registered HTTP method tokens recognized by Blank for method
 /// classification.
