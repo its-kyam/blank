@@ -55,67 +55,67 @@ impl Drop for Readiness {
     }
 }
 
-pub(super) struct TcpListener {
+pub(crate) struct TcpListener {
     inner: StdTcpListener,
     readiness: Readiness,
 }
 
-pub(super) struct TcpStream {
+pub(crate) struct TcpStream {
     inner: StdTcpStream,
     readiness: Readiness,
 }
 
-pub(super) struct UdpSocket {
+pub(crate) struct UdpSocket {
     inner: StdUdpSocket,
     readiness: Readiness,
 }
 
-pub(super) struct TcpAccept<'a> {
+pub(crate) struct TcpAccept<'a> {
     listener: &'a mut TcpListener,
 }
 
-pub(super) struct TcpRead<'a> {
+pub(crate) struct TcpRead<'a> {
     stream: &'a mut TcpStream,
     buffer: &'a mut [u8],
 }
 
-pub(super) struct TcpWriteAll<'a> {
+pub(crate) struct TcpWriteAll<'a> {
     stream: &'a mut TcpStream,
     buffer: &'a [u8],
     offset: usize,
 }
 
-pub(super) struct TcpConnect {
+pub(crate) struct TcpConnect {
     io: Arc<IoControl>,
     address: SocketAddr,
     stream: Option<StdTcpStream>,
     readiness: Option<Readiness>,
 }
 
-pub(super) struct UdpRecvFrom<'a> {
+pub(crate) struct UdpRecvFrom<'a> {
     socket: &'a mut UdpSocket,
     buffer: &'a mut [u8],
 }
 
-pub(super) struct UdpSendTo<'a> {
+pub(crate) struct UdpSendTo<'a> {
     socket: &'a mut UdpSocket,
     buffer: &'a [u8],
     address: SocketAddr,
 }
 
 impl TcpListener {
-    pub(super) fn bind(io: Arc<IoControl>, address: impl ToSocketAddrs) -> io::Result<Self> {
+    pub(crate) fn bind(io: Arc<IoControl>, address: impl ToSocketAddrs) -> io::Result<Self> {
         let inner = StdTcpListener::bind(address)?;
         inner.set_nonblocking(true)?;
         let readiness = Readiness::new(io, inner.as_raw_fd() as usize)?;
         Ok(Self { inner, readiness })
     }
 
-    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
-    pub(super) fn accept(&mut self) -> TcpAccept<'_> {
+    pub(crate) fn accept(&mut self) -> TcpAccept<'_> {
         TcpAccept { listener: self }
     }
 }
@@ -125,14 +125,14 @@ impl TcpStream {
         Self { inner, readiness }
     }
 
-    pub(super) fn read<'a>(&'a mut self, buffer: &'a mut [u8]) -> TcpRead<'a> {
+    pub(crate) fn read<'a>(&'a mut self, buffer: &'a mut [u8]) -> TcpRead<'a> {
         TcpRead {
             stream: self,
             buffer,
         }
     }
 
-    pub(super) fn write_all<'a>(&'a mut self, buffer: &'a [u8]) -> TcpWriteAll<'a> {
+    pub(crate) fn write_all<'a>(&'a mut self, buffer: &'a [u8]) -> TcpWriteAll<'a> {
         TcpWriteAll {
             stream: self,
             buffer,
@@ -142,25 +142,25 @@ impl TcpStream {
 }
 
 impl UdpSocket {
-    pub(super) fn bind(io: Arc<IoControl>, address: impl ToSocketAddrs) -> io::Result<Self> {
+    pub(crate) fn bind(io: Arc<IoControl>, address: impl ToSocketAddrs) -> io::Result<Self> {
         let inner = StdUdpSocket::bind(address)?;
         inner.set_nonblocking(true)?;
         let readiness = Readiness::new(io, inner.as_raw_fd() as usize)?;
         Ok(Self { inner, readiness })
     }
 
-    pub(super) fn local_addr(&self) -> io::Result<SocketAddr> {
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
     }
 
-    pub(super) fn recv_from<'a>(&'a mut self, buffer: &'a mut [u8]) -> UdpRecvFrom<'a> {
+    pub(crate) fn recv_from<'a>(&'a mut self, buffer: &'a mut [u8]) -> UdpRecvFrom<'a> {
         UdpRecvFrom {
             socket: self,
             buffer,
         }
     }
 
-    pub(super) fn send_to<'a>(
+    pub(crate) fn send_to<'a>(
         &'a mut self,
         buffer: &'a [u8],
         address: SocketAddr,
@@ -174,7 +174,7 @@ impl UdpSocket {
 }
 
 impl TcpConnect {
-    pub(super) fn new(io: Arc<IoControl>, address: SocketAddr) -> Self {
+    pub(crate) fn new(io: Arc<IoControl>, address: SocketAddr) -> Self {
         Self {
             io,
             address,

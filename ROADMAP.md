@@ -42,9 +42,9 @@ only after all their steps are green.
   unbounded MPSC channels, an async mutex, and a semaphore.
 - [x] Add nonblocking runtime TCP/UDP sockets using the reactor.
 - [x] Add a bounded `spawn_blocking` pool.
-- [ ] Support asynchronous and synchronous handlers; run synchronous handlers on the
+- [x] Support asynchronous and synchronous handlers; run synchronous handlers on the
   executor and document blocking-work guidance.
-- [ ] Add `Blank::serve_rt()` without changing `serve()`.
+- [x] Add `Blank::serve_rt()` without changing `serve()`.
 - [ ] Add kqueue and Windows reactor backends behind the same trait.
 - [ ] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
   in-flight requests; run Miri on feasible non-syscall code.
@@ -196,3 +196,12 @@ only after all their steps are green.
 - `spawn_blocking` uses a fixed worker pool and a bounded 256-job queue. Submission
   returns `QueueFull` instead of blocking an executor worker; panics are surfaced from
   the join handle while the worker remains available for later jobs.
+- Async route handlers take owned `BlankReq` and `BlankRes` values and return a
+  `Send + 'static` future. This accepts async function items without borrowing request
+  state across executor boundaries; `route_method_async` normalizes methods and shares
+  the router's existing precedence and HEAD behavior. Async routes return 501 through
+  the legacy blocking server and execute on `serve_rt`.
+- `serve_rt` blocks the caller in an accept future, dispatches bounded per-connection
+  tasks to the executor, and retains the legacy `serve` behavior unchanged. The current
+  implementation is Linux-only; other targets return a named unsupported-runtime code
+  until their reactor backends are implemented.

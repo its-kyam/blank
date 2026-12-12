@@ -29,6 +29,7 @@ struct ExecutorInner {
     shutdown: AtomicBool,
     sleep_lock: Mutex<()>,
     wake: Condvar,
+    blocking_pool: Option<Arc<BlockingPool>>,
     #[cfg(target_os = "linux")]
     io: Option<Arc<IoControl>>,
 }
@@ -46,47 +47,52 @@ struct Task {
     executor: Weak<ExecutorInner>,
 }
 
-pub(super) struct Executor {
+pub(crate) struct Executor {
     inner: Arc<ExecutorInner>,
     workers: Vec<JoinHandle<()>>,
-    blocking_pool: BlockingPool,
+    blocking_pool: Arc<BlockingPool>,
     #[cfg(target_os = "linux")]
     io_driver: Option<IoDriver>,
 }
 
-pub(super) struct TaskJoinHandle<T> {
+pub(crate) struct TaskJoinHandle<T> {
     receiver: OneShotReceiver<T>,
 }
 
-pub(super) struct Sleep {
+pub(crate) struct Sleep {
     executor: Weak<ExecutorInner>,
     token: u64,
     deadline: Option<Instant>,
     registered: bool,
 }
 
-pub(super) struct Timeout<F> {
+pub(crate) struct Timeout<F> {
     future: Pin<Box<F>>,
     sleep: Sleep,
 }
 
+#[derive(Clone)]
+pub(crate) struct TimerHandle {
+    executor: Weak<ExecutorInner>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TimerError {
+pub(crate) enum TimerError {
     DeadlineOutOfRange,
     ExecutorStopped,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TimeoutError {
+pub(crate) enum TimeoutError {
     Elapsed,
     Timer(TimerError),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct TaskJoinError;
+pub(crate) struct TaskJoinError;
 
 impl Executor {
-    pub(super) fn new(worker_count: usize) -> io::Result<Self> {
+    pub(crate) fn new(worker_count: usize) -> io::Result<Self> {
         if worker_count == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -94,10 +100,13 @@ impl Executor {
             ));
         }
 
-        let blocking_pool = BlockingPool::new(worker_count, 256)?;
+        let blocking_pool = Arc::new(BlockingPool::new(worker_count, 256)?);
         #[cfg(target_os = "linux")]
         let io_driver = Some(IoDriver::new()?);
         let mut inner = new_inner(worker_count);
+        Arc::get_mut(&mut inner)
+            .expect("executor state is not yet shared")
+            .blocking_pool = Some(Arc::clone(&blocking_pool));
         #[cfg(target_os = "linux")]
         {
             Arc::get_mut(&mut inner)
@@ -132,7 +141,7 @@ impl Executor {
         })
     }
 
-    pub(super) fn spawn<F>(&self, future: F) -> TaskJoinHandle<F::Output>
+    pub(crate) fn spawn<F>(&self, future: F) -> TaskJoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
@@ -145,21 +154,31 @@ impl Executor {
     }
 
     pub(super) fn sleep(&self, duration: Duration) -> Sleep {
-        Sleep {
-            executor: Arc::downgrade(&self.inner),
-            token: self.inner.next_timer.fetch_add(1, Ordering::Relaxed),
-            deadline: Instant::now().checked_add(duration),
-            registered: false,
-        }
+        self.timer_handle().sleep(duration)
     }
 
     pub(super) fn timeout<F>(&self, future: F, duration: Duration) -> Timeout<F>
     where
         F: Future,
     {
-        Timeout {
-            future: Box::pin(future),
-            sleep: self.sleep(duration),
+        self.timer_handle().timeout(future, duration)
+    }
+
+    pub(crate) fn timer_handle(&self) -> TimerHandle {
+        TimerHandle {
+            executor: Arc::downgrade(&self.inner),
+        }
+    }
+
+    pub(crate) fn block_on<F: Future>(&self, future: F) -> F::Output {
+        let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+        let mut context = Context::from_waker(&waker);
+        let mut future = Box::pin(future);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+                return output;
+            }
+            thread::park();
         }
     }
 
@@ -175,7 +194,7 @@ impl Executor {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn tcp_listener(
+    pub(crate) fn tcp_listener(
         &self,
         address: impl std::net::ToSocketAddrs,
     ) -> io::Result<TcpListener> {
@@ -184,12 +203,12 @@ impl Executor {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn tcp_connect(&self, address: std::net::SocketAddr) -> io::Result<TcpConnect> {
+    pub(crate) fn tcp_connect(&self, address: std::net::SocketAddr) -> io::Result<TcpConnect> {
         Ok(TcpConnect::new(self.io_control()?, address))
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn udp_socket(
+    pub(crate) fn udp_socket(
         &self,
         address: impl std::net::ToSocketAddrs,
     ) -> io::Result<UdpSocket> {
@@ -226,6 +245,32 @@ impl Executor {
         });
         lock(&self.inner.active).insert(id, Arc::clone(&task));
         task.enqueue();
+    }
+}
+
+impl TimerHandle {
+    pub(crate) fn sleep(&self, duration: Duration) -> Sleep {
+        let token = self
+            .executor
+            .upgrade()
+            .map(|executor| executor.next_timer.fetch_add(1, Ordering::Relaxed))
+            .unwrap_or(0);
+        Sleep {
+            executor: self.executor.clone(),
+            token,
+            deadline: Instant::now().checked_add(duration),
+            registered: false,
+        }
+    }
+
+    pub(crate) fn timeout<F>(&self, future: F, duration: Duration) -> Timeout<F>
+    where
+        F: Future,
+    {
+        Timeout {
+            future: Box::pin(future),
+            sleep: self.sleep(duration),
+        }
     }
 }
 
@@ -333,6 +378,7 @@ fn new_inner(worker_count: usize) -> Arc<ExecutorInner> {
         shutdown: AtomicBool::new(false),
         sleep_lock: Mutex::new(()),
         wake: Condvar::new(),
+        blocking_pool: None,
         #[cfg(target_os = "linux")]
         io: None,
     })
@@ -379,6 +425,11 @@ impl Task {
             return;
         };
 
+        let executor = self.executor.upgrade();
+        let blocking_pool = executor
+            .as_ref()
+            .and_then(|executor| executor.blocking_pool.as_ref());
+        let _blocking_guard = super::blocking::enter_pool(blocking_pool);
         if pending.as_mut().poll(&mut context).is_ready() {
             future.take();
             drop(future);
@@ -400,6 +451,18 @@ impl Wake for Task {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.enqueue();
+    }
+}
+
+struct ThreadWaker(thread::Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -593,6 +656,13 @@ mod tests {
             .unwrap();
         let result = wait_join(executor.spawn(blocking)).unwrap().unwrap();
         assert_eq!(result, "blank-blocking-0");
+    }
+
+    #[test]
+    fn public_spawn_blocking_future_uses_the_current_runtime_pool() {
+        let executor = Executor::new(1).unwrap();
+        let task = executor.spawn(async { super::super::blocking::spawn_blocking(|| 42).await });
+        assert_eq!(wait_join(task), Ok(Ok(42)));
     }
 
     #[test]

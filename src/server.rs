@@ -11,10 +11,11 @@
 //! A request follows this path:
 //!
 //! 1. A [`Blank`] value owns the configured host, TCP port, and route registry.
-//! 2. `serve_await` or `serve_async` binds a [`TcpListener`] to that address. The
-//!    asynchronous-named entry point means that the listener runs on a background
-//!    operating-system thread; it does not create a Future or require an async runtime.
-//! 3. The listener accepts a TCP connection and assigns it to a bounded worker thread.
+//! 2. `serve_await` and `serve_async` use the legacy blocking listener. `serve_rt`
+//!    binds a nonblocking listener on Blank's runtime and drives socket readiness with
+//!    the Linux epoll backend.
+//! 3. The blocking listener assigns accepted connections to bounded OS threads; the
+//!    runtime listener dispatches them as executor tasks.
 //! 4. The worker reads one HTTP request, enforcing the configured header, body, and
 //!    time limits, then parses the request line, headers, URL query, and supported form
 //!    fields.
@@ -26,12 +27,13 @@
 //!
 //! ## Concurrency model
 //!
-//! The listener uses blocking `accept()` rather than repeatedly checking an idle
-//! socket. The operating system can therefore put the listener thread to sleep until
-//! a connection arrives. Accepted connections are handled by separate worker threads,
-//! subject to `MAX_ACTIVE_CONNECTIONS`; Blank does not create an unbounded thread for
-//! every incoming client. Completed workers are reaped, and shutdown joins the workers
-//! that are still active.
+//! The legacy listener uses blocking `accept()` rather than repeatedly checking an
+//! idle socket. The operating system can therefore put the listener thread to sleep
+//! until a connection arrives. Accepted connections use bounded OS worker threads.
+//! `serve_rt` instead uses the executor and reactor, dispatching requests as tasks and
+//! enforcing the same active-connection limit. Synchronous handlers run on runtime
+//! workers; keep them short and use async handlers with `spawn_blocking` for long
+//! blocking work.
 //!
 //! ## Protocol and implementation boundaries
 //!
@@ -77,6 +79,8 @@
 //! ```
 //!
 
+#[cfg(not(target_os = "linux"))]
+use crate::constants::ERROR_RUNTIME_UNSUPPORTED;
 use crate::constants::{
     BODY_BAD_GATEWAY, BODY_BAD_REQUEST, BODY_CONTENT_TOO_LARGE, BODY_FORBIDDEN,
     BODY_GATEWAY_TIMEOUT, BODY_HTTP_VERSION_NOT_SUPPORTED, BODY_INTERNAL_SERVER_ERROR,
@@ -104,20 +108,33 @@ use crate::constants::{
     MULTIPART_NAME_PARAMETER, REAL_HTTP_METHODS, SERVER_THREAD_NAME, SERVER_WAKE_TIMEOUT_MS,
     SUPPORTED_HTTP_METHODS, SUPPORTED_HTTP_VERSIONS,
 };
-use crate::router::{RouteMatch, Router};
+use crate::router::{RouteMatch, Router, async_handler};
+#[cfg(target_os = "linux")]
+use crate::runtime::executor::{Executor, TimeoutError, TimerHandle};
+#[cfg(target_os = "linux")]
+use crate::runtime::net::TcpStream as RuntimeTcpStream;
 
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type SharedState = Arc<dyn Any + Send + Sync + 'static>;
+
+struct ActiveConnection(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 type BeforeHook = Arc<dyn Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static>;
 type AfterHook = Arc<dyn Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static>;
 
@@ -2748,6 +2765,70 @@ impl Blank {
         self
     }
 
+    /// Registers an asynchronous any-method handler.
+    ///
+    /// The handler takes owned request and response values and returns a future that
+    /// produces the response. This supports ordinary `async fn` items and capturing
+    /// async closures. Async routes run only with [`Blank::serve_rt`]; the legacy
+    /// blocking server responds with 501 for them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn index(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.text("async index");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.route_async("/", index);
+    /// assert!(app.has_route("/"));
+    /// ```
+    pub fn route_async<F, Fut>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        self.router
+            .add_async_any(&normalize_route(route), async_handler(view));
+        self
+    }
+
+    /// Registers an asynchronous handler for a specific HTTP method.
+    ///
+    /// The method is normalized to uppercase. Method-specific handlers retain the
+    /// router's normal precedence and 405/`Allow` behavior. Use [`Blank::serve_rt`] to
+    /// execute async routes; the legacy blocking server responds with 501 for them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn list(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.json("[]");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.route_method_async("/items", "get", list);
+    /// assert!(app.has_route("/items"));
+    /// ```
+    pub fn route_method_async<F, Fut>(&mut self, route: &str, method: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        self.router.add_async_method(
+            &normalize_route(route),
+            &method.to_ascii_uppercase(),
+            async_handler(view),
+        );
+        self
+    }
+
     fn route_method<F>(&mut self, route: &str, method: &str, view: F) -> &mut Self
     where
         F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
@@ -3090,6 +3171,100 @@ impl Blank {
         self.serve_await()
     }
 
+    /// Runs the server using Blank's asynchronous runtime and nonblocking sockets.
+    ///
+    /// This mode binds an asynchronous TCP listener, polls connections through the
+    /// runtime reactor, and dispatches each request as a runtime task. Async handlers
+    /// registered with [`Blank::route_async`] and [`Blank::route_method_async`] are
+    /// awaited directly. Synchronous handlers also run on runtime workers; keep them
+    /// short and use an async handler with `spawn_blocking` for long blocking work.
+    ///
+    /// The call blocks while the server is running, like [`Blank::serve`]. It returns
+    /// when the accept loop fails. The current runtime socket backend is Linux-only;
+    /// other platforms return [`crate::constants::ERROR_RUNTIME_UNSUPPORTED`]. The existing blocking
+    /// `serve` and `serve_await` methods remain unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn home(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.text("served by Blank's runtime");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.route_method_async("/", "GET", home);
+    /// app.serve_rt().expect("runtime server failed");
+    /// ```
+    #[cfg(target_os = "linux")]
+    pub fn serve_rt(&self) -> Result<(), BlankError> {
+        let worker_count = thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1);
+        let executor = Executor::new(worker_count).map_err(|_| ERROR_SPAWN_SERVER_THREAD)?;
+        let mut listener = executor
+            .tcp_listener((self.host.as_str(), self.tcp_port))
+            .map_err(|_| ERROR_BIND_SERVER)?;
+        let routes = Arc::new(self.router.clone());
+        let state = self.state.clone();
+        let middleware = Arc::new(self.middleware.clone());
+        let active = Arc::new(AtomicUsize::new(0));
+        let timers = executor.timer_handle();
+        let executor_ref = &executor;
+
+        executor.block_on(async move {
+            loop {
+                let (mut client, _) = listener
+                    .accept()
+                    .await
+                    .map_err(|_| ERROR_ACCEPT_CONNECTION)?;
+
+                if active.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    let response = http_return!(
+                        HTTP_SERVICE_UNAVAILABLE,
+                        BODY_SERVICE_UNAVAILABLE.as_bytes(),
+                        CONTENT_TYPE_TEXT,
+                        &HashMap::<String, Vec<String>>::new(),
+                        true
+                    );
+                    let write = client.write_all(&response);
+                    let _ = timers
+                        .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                        .await;
+                    continue;
+                }
+
+                let connection = ActiveConnection(Arc::clone(&active));
+                let task = handle_connection_rt(
+                    client,
+                    Arc::clone(&routes),
+                    state.clone(),
+                    Arc::clone(&middleware),
+                    timers.clone(),
+                    connection,
+                );
+                drop(executor_ref.spawn(task));
+            }
+        })
+    }
+
+    /// Returns [`crate::constants::ERROR_RUNTIME_UNSUPPORTED`] where no runtime socket reactor exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, constants::ERROR_RUNTIME_UNSUPPORTED};
+    /// let app = Blank::new();
+    /// assert_eq!(app.serve_rt(), Err(ERROR_RUNTIME_UNSUPPORTED));
+    /// ```
+    #[cfg(not(target_os = "linux"))]
+    pub fn serve_rt(&self) -> Result<(), BlankError> {
+        Err(ERROR_RUNTIME_UNSUPPORTED)
+    }
+
     /// Binds the configured address and starts the listener on a background OS thread.
     ///
     /// Despite the method name, this implementation does not return a Future and does
@@ -3208,6 +3383,66 @@ impl BlankGroup<'_> {
     {
         let route = join_group_route(&self.prefix, route);
         self.app.route_func(&route, view);
+        self
+    }
+
+    /// Registers an asynchronous any-method handler under the group prefix.
+    ///
+    /// The handler takes owned request and response values and returns a response.
+    /// Async handlers require [`Blank::serve_rt`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn health(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.text("ok");
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.route_async("/health", health); });
+    /// assert!(app.has_route("/api/health"));
+    /// ```
+    pub fn route_async<F, Fut>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.route_async(&route, view);
+        self
+    }
+
+    /// Registers an asynchronous method-specific handler under the group prefix.
+    ///
+    /// The method is normalized to uppercase. Async handlers require
+    /// [`Blank::serve_rt`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    ///
+    /// async fn create(_: BlankReq, mut response: BlankRes) -> BlankRes {
+    ///     response.created();
+    ///     response
+    /// }
+    ///
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.route_method_async("/items", "POST", create);
+    /// });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn route_method_async<F, Fut>(&mut self, route: &str, method: &str, view: F) -> &mut Self
+    where
+        F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = BlankRes> + Send + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.route_method_async(&route, method, view);
         self
     }
 
@@ -4583,6 +4818,10 @@ fn handle_connection(
                         request.request.params = params;
                         view(&request.request, &mut out);
                     }
+                    Ok(RouteMatch::AsyncView { params, .. }) => {
+                        request.request.params = params;
+                        out.status(HTTP_NOT_IMPLEMENTED).text(BODY_NOT_IMPLEMENTED);
+                    }
                     Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
                         request.request.params = params;
                         out.method_not_allowed()
@@ -4639,6 +4878,272 @@ fn handle_connection(
     // Send the response. A failed client write simply ends this worker.
     let _ = write_all_timeout(&mut client, &response);
     let _ = client.shutdown(Shutdown::Both);
+}
+
+#[cfg(target_os = "linux")]
+async fn handle_connection_rt(
+    mut client: RuntimeTcpStream,
+    routes: Arc<Router>,
+    state: Option<SharedState>,
+    middleware: Arc<MiddlewareConfig>,
+    timers: TimerHandle,
+    _active: ActiveConnection,
+) {
+    let request = match read_http_request_rt(&mut client, &timers).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return,
+        Err(error) => {
+            let (status, body) = error.response();
+            let response = http_return!(
+                status,
+                body.as_bytes(),
+                CONTENT_TYPE_TEXT,
+                &HashMap::<String, Vec<String>>::new(),
+                true
+            );
+            let write = client.write_all(&response);
+            let _ = timers
+                .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                .await;
+            return;
+        }
+    };
+
+    let is_head_request = request.starts_with(b"HEAD ");
+    let response = match parse_http_request(&request) {
+        Ok(mut request) => {
+            request.request.state = RequestState(state);
+            let mut out = BlankRes::new();
+            let groups = middleware.groups_for_path(&request.request.route);
+            let mut short_circuit = false;
+
+            for hook in &middleware.before {
+                if hook(&request.request, &mut out) {
+                    short_circuit = true;
+                    break;
+                }
+            }
+            if !short_circuit {
+                'groups: for group in &groups {
+                    for hook in &group.before {
+                        if hook(&request.request, &mut out) {
+                            short_circuit = true;
+                            break 'groups;
+                        }
+                    }
+                }
+            }
+
+            if !short_circuit {
+                match routes.resolve(&request.request.route, request.request.method()) {
+                    Ok(RouteMatch::View { view, params }) => {
+                        request.request.params = params;
+                        view(&request.request, &mut out);
+                    }
+                    Ok(RouteMatch::AsyncView { view, params }) => {
+                        request.request.params = params;
+                        out = view(request.request.clone(), out).await;
+                    }
+                    Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                        request.request.params = params;
+                        out.method_not_allowed()
+                            .set_header("Allow", allowed.join(", "));
+                    }
+                    Ok(RouteMatch::NotFound) => {
+                        out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                    }
+                    Err(()) => {
+                        out.bad_request();
+                    }
+                }
+            }
+
+            for group in groups.iter().rev() {
+                for hook in &group.after {
+                    hook(&request.request, &mut out);
+                }
+            }
+            for hook in &middleware.after {
+                hook(&request.request, &mut out);
+            }
+
+            http_return!(
+                out.status,
+                out.body.content(),
+                out.response_content_type(),
+                &out.headers,
+                !is_head_request
+            )
+        }
+        Err(status) => {
+            let body = match status {
+                HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                _ => BODY_REQUEST_ERROR,
+            };
+            http_return!(
+                status,
+                body.as_bytes(),
+                CONTENT_TYPE_TEXT,
+                &HashMap::<String, Vec<String>>::new(),
+                !is_head_request
+            )
+        }
+    };
+
+    let write = client.write_all(&response);
+    let _ = timers
+        .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+        .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn read_http_request_rt(
+    client: &mut RuntimeTcpStream,
+    timers: &TimerHandle,
+) -> Result<Option<Vec<u8>>, RequestReadError> {
+    let mut request = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    let mut buffer = HTTP_BUFFER;
+    let mut headers_complete = false;
+    let mut expected_length: Option<usize> = None;
+    let started = Instant::now();
+    let timeout = Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS);
+
+    loop {
+        let read_limit = match expected_length {
+            Some(length) => length.saturating_sub(request.len()).min(buffer.len()),
+            None => buffer.len(),
+        };
+        if read_limit == 0 {
+            return Ok(Some(request));
+        }
+
+        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+            return Err(RequestReadError::TimedOut);
+        };
+        if remaining.is_zero() {
+            return Err(RequestReadError::TimedOut);
+        }
+
+        let read = client.read(&mut buffer[..read_limit]);
+        let bytes_read = match timers.timeout(read, remaining).await {
+            Ok(Ok(0)) if request.is_empty() => return Ok(None),
+            Ok(Ok(0)) => return Err(RequestReadError::BadRequest),
+            Ok(Ok(bytes_read)) => bytes_read,
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(_)) => return Err(RequestReadError::Io),
+            Err(TimeoutError::Elapsed) => return Err(RequestReadError::TimedOut),
+            Err(TimeoutError::Timer(_)) => return Err(RequestReadError::Io),
+        };
+
+        request.extend_from_slice(&buffer[..bytes_read]);
+        if !headers_complete {
+            if let Some(end) = find_bytes(&request, HTTP_HEADER_END) {
+                if end > MAX_HTTP_HEADER_SIZE {
+                    return Err(RequestReadError::HeaderTooLarge);
+                }
+                let (content_length, has_transfer_encoding) =
+                    request_body_metadata(&request[..end])?;
+                if has_transfer_encoding {
+                    return Err(RequestReadError::NotImplemented);
+                }
+                if content_length > MAX_HTTP_BODY_SIZE {
+                    return Err(RequestReadError::BodyTooLarge);
+                }
+                expected_length = Some(end + HTTP_HEADER_END.len() + content_length);
+                headers_complete = true;
+            } else if request.len() > MAX_HTTP_HEADER_SIZE {
+                return Err(RequestReadError::HeaderTooLarge);
+            }
+        }
+
+        if let Some(total_length) = expected_length
+            && request.len() >= total_length
+        {
+            request.truncate(total_length);
+            return Ok(Some(request));
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod runtime_server_tests {
+    use super::*;
+    use crate::runtime::executor::{TaskJoinError, TaskJoinHandle};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::mpsc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct NotifyWake(mpsc::Sender<()>);
+
+    impl Wake for NotifyWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    fn wait_join<T>(join: TaskJoinHandle<T>) -> Result<T, TaskJoinError> {
+        let (sender, receiver) = mpsc::channel();
+        let waker = Waker::from(Arc::new(NotifyWake(sender)));
+        let mut context = Context::from_waker(&waker);
+        let mut join = Box::pin(join);
+        loop {
+            match Pin::new(&mut join).poll(&mut context) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => receiver
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("runtime task should wake its join handle"),
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_dispatches_async_and_synchronous_routes() {
+        async fn async_view(_: BlankReq, mut response: BlankRes) -> BlankRes {
+            response.text("async response");
+            response
+        }
+        fn sync_view(_: &BlankReq, response: &mut BlankRes) {
+            response.text("sync response");
+        }
+
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_method_async("/async", "GET", async_view)
+            .route_func("/sync", sync_view);
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        for (path, expected) in [("/async", "async response"), ("/sync", "sync response")] {
+            let mut client = TcpStream::connect(address).unwrap();
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let (stream, _) = executor.block_on(listener.accept()).unwrap();
+            let task = executor.spawn(handle_connection_rt(
+                stream,
+                Arc::clone(&routes),
+                app.state.clone(),
+                Arc::clone(&middleware),
+                timers.clone(),
+                ActiveConnection(Arc::new(AtomicUsize::new(1))),
+            ));
+
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.contains(expected));
+            assert_eq!(wait_join(task), Ok(()));
+        }
+    }
 }
 
 /// Constructs a default-host `Blank` configuration from a TCP port value.

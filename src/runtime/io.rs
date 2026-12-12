@@ -2,7 +2,7 @@ use std::io;
 use std::sync::Mutex;
 
 #[derive(Default)]
-pub(super) struct IoStatus {
+pub(crate) struct IoStatus {
     state: Mutex<IoStatusState>,
 }
 

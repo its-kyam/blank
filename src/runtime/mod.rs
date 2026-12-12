@@ -1,13 +1,13 @@
 #[allow(dead_code)]
-mod blocking;
+pub(crate) mod blocking;
 #[allow(dead_code)]
-mod executor;
+pub(crate) mod executor;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
 mod io;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]
-mod net;
+pub(crate) mod net;
 #[allow(dead_code)]
 mod reactor;
 #[allow(dead_code)]

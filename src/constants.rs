@@ -1070,3 +1070,9 @@ pub const ERROR_SPAWN_SERVER_THREAD: BlankError = 4;
 /// not contain the panic payload or a backtrace; any such diagnostic information must be
 /// obtained from the relevant panic or thread-handling context.
 pub const ERROR_SERVER_THREAD_PANIC: BlankError = 5;
+
+/// Error code returned when the runtime-backed server mode is unavailable.
+///
+/// The code is `6`. It is used on platforms where Blank does not yet provide a runtime
+/// socket reactor. The blocking server remains available on those platforms.
+pub const ERROR_RUNTIME_UNSUPPORTED: BlankError = 6;

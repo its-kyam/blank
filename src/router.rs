@@ -7,9 +7,13 @@
 
 use crate::server::{BlankReq, BlankRes};
 use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 pub(crate) type Handler = Arc<dyn Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static>;
+pub(crate) type AsyncHandler =
+    Arc<dyn Fn(BlankReq, BlankRes) -> Pin<Box<dyn Future<Output = BlankRes> + Send>> + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct Router {
@@ -33,8 +37,14 @@ struct ParameterEdge {
 
 #[derive(Clone, Default)]
 struct RouteHandlers {
-    any_method: Option<Handler>,
-    methods: HashMap<String, Handler>,
+    any_method: Option<RegisteredHandler>,
+    methods: HashMap<String, RegisteredHandler>,
+}
+
+#[derive(Clone)]
+enum RegisteredHandler {
+    Sync(Handler),
+    Async(AsyncHandler),
 }
 
 pub(crate) enum RouteMatch {
@@ -42,11 +52,26 @@ pub(crate) enum RouteMatch {
         view: Handler,
         params: HashMap<String, String>,
     },
+    AsyncView {
+        view: AsyncHandler,
+        params: HashMap<String, String>,
+    },
     MethodNotAllowed {
         allowed: Vec<String>,
         params: HashMap<String, String>,
     },
     NotFound,
+}
+
+pub(crate) fn async_handler<F, Fut>(view: F) -> AsyncHandler
+where
+    F: Fn(BlankReq, BlankRes) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = BlankRes> + Send + 'static,
+{
+    Arc::new(move |request, response| {
+        Box::pin(view(request, response))
+            as Pin<Box<dyn Future<Output = BlankRes> + Send + 'static>>
+    })
 }
 
 impl Node {
@@ -89,14 +114,44 @@ impl Default for Router {
 impl Router {
     pub(crate) fn add_any(&mut self, path: &str, view: Handler) {
         let handlers = self.insert_path(path);
-        if handlers.any_method.replace(view).is_none() {
+        if handlers
+            .any_method
+            .replace(RegisteredHandler::Sync(view))
+            .is_none()
+        {
+            self.route_count += 1;
+        }
+    }
+
+    pub(crate) fn add_async_any(&mut self, path: &str, view: AsyncHandler) {
+        let handlers = self.insert_path(path);
+        if handlers
+            .any_method
+            .replace(RegisteredHandler::Async(view))
+            .is_none()
+        {
             self.route_count += 1;
         }
     }
 
     pub(crate) fn add_method(&mut self, path: &str, method: &str, view: Handler) {
         let handlers = self.insert_path(path);
-        if handlers.methods.insert(method.to_string(), view).is_none() {
+        if handlers
+            .methods
+            .insert(method.to_string(), RegisteredHandler::Sync(view))
+            .is_none()
+        {
+            self.route_count += 1;
+        }
+    }
+
+    pub(crate) fn add_async_method(&mut self, path: &str, method: &str, view: AsyncHandler) {
+        let handlers = self.insert_path(path);
+        if handlers
+            .methods
+            .insert(method.to_string(), RegisteredHandler::Async(view))
+            .is_none()
+        {
             self.route_count += 1;
         }
     }
@@ -139,7 +194,10 @@ impl Router {
         };
 
         if let Some(view) = view.or_else(|| handlers.any_method.clone()) {
-            return Ok(RouteMatch::View { view, params });
+            return Ok(match view {
+                RegisteredHandler::Sync(view) => RouteMatch::View { view, params },
+                RegisteredHandler::Async(view) => RouteMatch::AsyncView { view, params },
+            });
         }
 
         let mut allowed: BTreeSet<String> = handlers.methods.keys().cloned().collect();
