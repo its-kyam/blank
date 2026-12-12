@@ -120,11 +120,11 @@ use std::fmt;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::ops::Deref;
-use std::sync::Arc;
+use std::ops::{Deref, Range};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -343,6 +343,167 @@ pub type BlankQuery = HashMap<String, Vec<String>>;
 /// ```
 pub type BlankForms = HashMap<String, Vec<String>>;
 
+#[derive(Clone, Debug)]
+enum RequestText {
+    Owned(String),
+    Backed(Range<usize>),
+}
+
+impl Default for RequestText {
+    fn default() -> Self {
+        Self::Owned(String::new())
+    }
+}
+
+impl RequestText {
+    fn as_str<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>) -> &'a str {
+        match self {
+            Self::Owned(value) => value,
+            Self::Backed(range) => {
+                let bytes = &backing.expect("borrowed request text has a backing buffer")[..];
+                std::str::from_utf8(&bytes[range.clone()])
+                    .expect("parsed request text is valid UTF-8")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum RequestBytes {
+    Owned(Vec<u8>),
+    Backed(Range<usize>),
+}
+
+impl Default for RequestBytes {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl RequestBytes {
+    fn as_slice<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>) -> &'a [u8] {
+        match self {
+            Self::Owned(value) => value,
+            Self::Backed(range) => {
+                &backing.expect("borrowed request body has a backing buffer")[range.clone()]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct HeaderRange {
+    name: Range<usize>,
+    value: Range<usize>,
+}
+
+#[derive(Clone, Debug)]
+enum HeaderSource {
+    Owned(BlankHeaders),
+    Backed(Vec<HeaderRange>),
+}
+
+#[derive(Debug)]
+struct RequestHeaders {
+    source: HeaderSource,
+    cached: OnceLock<BlankHeaders>,
+}
+
+impl Default for RequestHeaders {
+    fn default() -> Self {
+        Self {
+            source: HeaderSource::Owned(BlankHeaders::new()),
+            cached: OnceLock::new(),
+        }
+    }
+}
+
+impl Clone for RequestHeaders {
+    fn clone(&self) -> Self {
+        let cached = OnceLock::new();
+        if let Some(headers) = self.cached.get() {
+            let _ = cached.set(headers.clone());
+        }
+        Self {
+            source: self.source.clone(),
+            cached,
+        }
+    }
+}
+
+impl RequestHeaders {
+    fn backed(headers: Vec<HeaderRange>) -> Self {
+        Self {
+            source: HeaderSource::Backed(headers),
+            cached: OnceLock::new(),
+        }
+    }
+
+    fn as_map<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>) -> &'a BlankHeaders {
+        self.cached.get_or_init(|| match &self.source {
+            HeaderSource::Owned(headers) => headers.clone(),
+            HeaderSource::Backed(headers) => {
+                let bytes = &backing.expect("borrowed headers have a backing buffer")[..];
+                let mut values = BlankHeaders::new();
+                for header in headers {
+                    let name = std::str::from_utf8(&bytes[header.name.clone()])
+                        .expect("parsed header names are valid UTF-8")
+                        .to_ascii_lowercase();
+                    let value = std::str::from_utf8(&bytes[header.value.clone()])
+                        .expect("parsed header values are valid UTF-8")
+                        .to_string();
+                    values.entry(name).or_default().push(value);
+                }
+                values
+            }
+        })
+    }
+
+    fn first_value<'a>(&'a self, backing: Option<&'a Arc<Vec<u8>>>, name: &str) -> Option<&'a str> {
+        match &self.source {
+            HeaderSource::Owned(headers) => headers
+                .get(&name.to_ascii_lowercase())
+                .and_then(|values| values.first())
+                .map(String::as_str),
+            HeaderSource::Backed(headers) => {
+                let bytes = &backing.expect("borrowed headers have a backing buffer")[..];
+                headers
+                    .iter()
+                    .find(|header| bytes[header.name.clone()].eq_ignore_ascii_case(name.as_bytes()))
+                    .map(|header| {
+                        std::str::from_utf8(&bytes[header.value.clone()])
+                            .expect("parsed header values are valid UTF-8")
+                    })
+            }
+        }
+    }
+
+    fn has_token(&self, backing: Option<&Arc<Vec<u8>>>, name: &str, expected: &str) -> bool {
+        match &self.source {
+            HeaderSource::Owned(headers) => headers
+                .get(&name.to_ascii_lowercase())
+                .into_iter()
+                .flatten()
+                .flat_map(|value| value.split(','))
+                .any(|value| value.trim().eq_ignore_ascii_case(expected)),
+            HeaderSource::Backed(headers) => {
+                let bytes = &backing.expect("borrowed headers have a backing buffer")[..];
+                headers
+                    .iter()
+                    .filter(|header| {
+                        bytes[header.name.clone()].eq_ignore_ascii_case(name.as_bytes())
+                    })
+                    .any(|header| {
+                        std::str::from_utf8(&bytes[header.value.clone()])
+                            .expect("parsed header values are valid UTF-8")
+                            .split(',')
+                            .any(|value| value.trim().eq_ignore_ascii_case(expected))
+                    })
+            }
+        }
+    }
+}
+
 /// The parsed HTTP request passed to a registered [`BlankView`].
 ///
 /// A `BlankReq` is created by the HTTP parser for a single accepted connection. The
@@ -399,19 +560,19 @@ pub type BlankForms = HashMap<String, Vec<String>>;
 /// For payloads that may not be UTF-8, use `body()` rather than assuming `body_text()`
 /// will succeed. A UTF-8 conversion failure is reported as `std::str::Utf8Error` and
 /// does not mutate or discard the original bytes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default)]
 pub struct BlankReq {
     /// The method token from the request line, stored as received after whitespace
     /// separation. Method support is checked by the parser before a request is passed
     /// to a view. Use [`BlankReq::method`] for read-only access and [`BlankReq::is_get`]
     /// or [`BlankReq::is_post`] for the convenience checks provided here.
-    method: String,
+    method: RequestText,
 
     /// The origin-form request path used for trie matching, without its query string.
     /// A request target `/users/4?expand=true` therefore stores `/users/4` here. The
     /// matched route's decoded captures are exposed separately through [`BlankReq::param`]
     /// and [`BlankReq::params`].
-    route: String,
+    route: RequestText,
 
     /// Decoded values captured by `:parameter` and `*catch-all` route segments.
     params: HashMap<String, String>,
@@ -420,18 +581,22 @@ pub struct BlankReq {
     /// against the supported-version list before constructing the request. It remains
     /// available for handlers that need to inspect which supported version the client
     /// used.
-    version: String,
+    version: RequestText,
 
     /// All parsed request headers. Names are normalized to lowercase and each name
     /// maps to a vector so that repeated header fields remain accessible. Prefer
     /// [`BlankReq::header`] for the first value or [`BlankReq::header_values`] when
     /// repeated values matter.
-    headers: BlankHeaders,
+    headers: RequestHeaders,
 
     /// The request body as received, limited by the configured maximum body size and
-    /// the parsed `Content-Length`. It remains a byte vector because HTTP payloads are
-    /// not necessarily text. Use [`BlankReq::body_text`] only when UTF-8 is appropriate.
-    body: Vec<u8>,
+    /// the parsed `Content-Length`. The parser stores a byte range into the shared
+    /// request buffer; HTTP payloads remain bytes because they are not necessarily
+    /// text. Use [`BlankReq::body_text`] only when UTF-8 is appropriate.
+    body: RequestBytes,
+
+    /// Reusable request bytes backing parsed line tokens, headers, and body.
+    backing: Option<Arc<Vec<u8>>>,
 
     /// Decoded query parameters extracted from the request target. Repeated keys keep
     /// all values in insertion order. Query parsing errors prevent the request from
@@ -445,6 +610,39 @@ pub struct BlankReq {
 
     /// Shared typed state configured on the application serving this request.
     state: RequestState,
+}
+
+impl PartialEq for BlankReq {
+    fn eq(&self, other: &Self) -> bool {
+        self.method() == other.method()
+            && self.route() == other.route()
+            && self.params == other.params
+            && self.version() == other.version()
+            && self.headers() == other.headers()
+            && self.body() == other.body()
+            && self.query == other.query
+            && self.forms == other.forms
+            && self.state == other.state
+    }
+}
+
+impl Eq for BlankReq {}
+
+impl fmt::Debug for BlankReq {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BlankReq")
+            .field("method", &self.method())
+            .field("route", &self.route())
+            .field("params", &self.params)
+            .field("version", &self.version())
+            .field("headers", &self.headers())
+            .field("body", &self.body())
+            .field("query", &self.query)
+            .field("forms", &self.forms)
+            .field("state", &self.state)
+            .finish()
+    }
 }
 
 /// Provides read-only map access to a request's headers.
@@ -486,7 +684,7 @@ impl Deref for BlankReq {
     /// deref coercion, while `request.header("Accept")` uses the dedicated
     /// case-insensitive accessor.
     fn deref(&self) -> &Self::Target {
-        &self.headers
+        self.headers.as_map(self.backing.as_ref())
     }
 }
 
@@ -515,7 +713,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn method(&self) -> &str {
-        &self.method
+        self.method.as_str(self.backing.as_ref())
     }
 
     /// Returns the path used to select the registered view, excluding the query string.
@@ -542,7 +740,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn route(&self) -> &str {
-        &self.route
+        self.route.as_str(self.backing.as_ref())
     }
 
     /// Returns the decoded value captured for one named path parameter.
@@ -630,7 +828,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn version(&self) -> &str {
-        &self.version
+        self.version.as_str(self.backing.as_ref())
     }
 
     /// Returns the complete parsed header map.
@@ -656,7 +854,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn headers(&self) -> &BlankHeaders {
-        &self.headers
+        self.headers.as_map(self.backing.as_ref())
     }
 
     /// Returns the first value associated with a request header name.
@@ -685,10 +883,7 @@ impl BlankReq {
     ///
     /// Use [`BlankReq::header_values`] when every repeated value is significant.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .get(&name.to_ascii_lowercase())
-            .and_then(|values| values.first())
-            .map(String::as_str)
+        self.headers.first_value(self.backing.as_ref(), name)
     }
 
     /// Returns all values associated with a request header name.
@@ -715,6 +910,7 @@ impl BlankReq {
     /// ```
     pub fn header_values(&self, name: &str) -> Option<&[String]> {
         self.headers
+            .as_map(self.backing.as_ref())
             .get(&name.to_ascii_lowercase())
             .map(Vec::as_slice)
     }
@@ -742,7 +938,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn body(&self) -> &[u8] {
-        &self.body
+        self.body.as_slice(self.backing.as_ref())
     }
 
     /// Interprets the request body as UTF-8 and returns it as text.
@@ -771,7 +967,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn body_text(&self) -> Result<&str, std::str::Utf8Error> {
-        std::str::from_utf8(&self.body)
+        std::str::from_utf8(self.body())
     }
 
     /// Returns the first `Content-Type` request header, if one was supplied.
@@ -989,7 +1185,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn is_post(&self) -> bool {
-        self.method == HTTP_METHOD_POST
+        self.method() == HTTP_METHOD_POST
     }
 
     /// Reports whether the parsed method token is exactly `GET`.
@@ -1016,7 +1212,7 @@ impl BlankReq {
     /// }
     /// ```
     pub fn is_get(&self) -> bool {
-        self.method == HTTP_METHOD_GET
+        self.method() == HTTP_METHOD_GET
     }
 }
 
@@ -4317,30 +4513,31 @@ struct ParsedRequest {
 }
 
 fn request_is_persistent(request: &BlankReq) -> bool {
-    let directives = request
-        .headers
-        .get("connection")
-        .into_iter()
-        .flatten()
-        .flat_map(|value| value.split(','))
-        .map(str::trim);
-    let (mut close, mut keep_alive) = (false, false);
-
-    for directive in directives {
-        if directive.eq_ignore_ascii_case(HTTP_CONNECTION_CLOSE) {
-            close = true;
-        } else if directive.eq_ignore_ascii_case("keep-alive") {
-            keep_alive = true;
-        }
-    }
-
-    if close {
+    if request.headers.has_token(
+        request.backing.as_ref(),
+        HTTP_RESPONSE_CONNECTION,
+        HTTP_CONNECTION_CLOSE,
+    ) {
         return false;
     }
-    match request.version.as_str() {
+    match request.version() {
         "HTTP/1.1" => true,
-        "HTTP/1.0" => keep_alive,
+        "HTTP/1.0" => request.headers.has_token(
+            request.backing.as_ref(),
+            HTTP_RESPONSE_CONNECTION,
+            "keep-alive",
+        ),
         _ => false,
+    }
+}
+
+fn reuse_request_buffer(backing: Arc<Vec<u8>>, request_length: usize) -> Vec<u8> {
+    match Arc::try_unwrap(backing) {
+        Ok(mut buffer) => {
+            buffer.drain(..request_length);
+            buffer
+        }
+        Err(backing) => backing[request_length..].to_vec(),
     }
 }
 
@@ -4375,7 +4572,34 @@ fn request_is_persistent(request: &BlankReq) -> bool {
 /// - A valid `GET /items?page=2 HTTP/1.1` produces route `/items` and query key `page`.
 /// - A repeated header such as two `Accept` lines creates one lowercase key with two values.
 /// - A target not beginning with `/`, unsupported version, malformed header, or incomplete body is rejected.
+#[cfg(test)]
 fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
+    parse_http_request_backed(Arc::new(request.to_vec()), request.len())
+}
+
+fn request_line_ranges(line: &str) -> Option<[Range<usize>; 3]> {
+    let mut ranges = Vec::with_capacity(3);
+    let mut token_start = None;
+    for (index, character) in line
+        .char_indices()
+        .chain(std::iter::once((line.len(), ' ')))
+    {
+        if character.is_whitespace() {
+            if let Some(start) = token_start.take() {
+                ranges.push(start..index);
+            }
+        } else if token_start.is_none() {
+            token_start = Some(index);
+        }
+    }
+    ranges.try_into().ok()
+}
+
+fn parse_http_request_backed(
+    backing: Arc<Vec<u8>>,
+    request_length: usize,
+) -> Result<ParsedRequest, &'static str> {
+    let request = backing.get(..request_length).ok_or(HTTP_BAD_REQUEST)?;
     // Find the end of the HTTP headers.
     let Some(header_end) = find_bytes(request, HTTP_HEADER_END) else {
         return Err(HTTP_BAD_REQUEST);
@@ -4384,25 +4608,15 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
     // Convert the header bytes into text.
     let header_text = std::str::from_utf8(&request[..header_end]).map_err(|_| HTTP_BAD_REQUEST)?;
 
-    // Parse the request line and all following header lines.
-    let mut lines = header_text.lines();
-
     // The first line contains method, route, and version.
-    let Some(line) = lines.next() else {
+    let line_end = header_text.find('\n').unwrap_or(header_text.len());
+    let line = header_text[..line_end].trim_end_matches('\r');
+    let Some([method_range, target_range, version_range]) = request_line_ranges(line) else {
         return Err(HTTP_BAD_REQUEST);
     };
-
-    let mut parts = line.split_whitespace();
-
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Err(HTTP_BAD_REQUEST);
-    };
-
-    // A request line must contain exactly three parts.
-    if parts.next().is_some() {
-        return Err(HTTP_BAD_REQUEST);
-    }
+    let method = &line[method_range.clone()];
+    let target = &line[target_range.clone()];
+    let version = &line[version_range.clone()];
 
     // Check whether the HTTP version is supported.
     if !SUPPORTED_HTTP_VERSIONS.contains(&version) {
@@ -4424,32 +4638,43 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
         return Err(HTTP_BAD_REQUEST);
     }
 
-    // Store every request header, including repeated header names.
-    let mut headers: BlankHeaders = HashMap::new();
-
-    for line in lines {
+    let mut header_ranges = Vec::new();
+    let mut header_offset = if line_end < header_text.len() {
+        line_end + 1
+    } else {
+        header_text.len()
+    };
+    for line in header_text[header_offset..].split_inclusive('\n') {
+        let line_start = header_offset;
+        header_offset += line.len();
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         // Ignore empty lines inside the parsed header section.
         if line.trim().is_empty() {
             continue;
         }
 
         // Every header must contain a name and a value.
-        let Some((name, value)) = line.split_once(':') else {
+        let Some(colon) = line.find(':') else {
             return Err(HTTP_BAD_REQUEST);
         };
 
-        let name = name.trim();
-        let value = value.trim();
+        let name_raw = &line[..colon];
+        let value_raw = &line[colon + 1..];
+        let name = name_raw.trim();
+        let value = value_raw.trim();
 
         // Reject malformed header names and line breaks in values.
         if !is_valid_header_name(name) || !is_valid_header_value(value) {
             return Err(HTTP_BAD_REQUEST);
         }
 
-        headers
-            .entry(name.to_ascii_lowercase())
-            .or_default()
-            .push(value.to_string());
+        let name_start = line_start + name_raw.len() - name_raw.trim_start().len();
+        let value_start = line_start + colon + 1 + value_raw.len() - value_raw.trim_start().len();
+        header_ranges.push(HeaderRange {
+            name: name_start..name_start + name.len(),
+            value: value_start..value_start + value.len(),
+        });
     }
 
     // The body length is checked again while parsing so this function
@@ -4473,37 +4698,37 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
     if request.len() < body_end {
         return Err(HTTP_BAD_REQUEST);
     }
-
-    let body = request[body_start..body_end].to_vec();
+    let body_range = body_start..body_end;
 
     // The query string is not part of the route registry key.
     let (path, query_string) = target.split_once('?').unwrap_or((target, ""));
     let query = parse_urlencoded(query_string.as_bytes()).map_err(|_| HTTP_BAD_REQUEST)?;
+    let route_range = target_range.start..target_range.start + path.len();
 
     // Forms are parsed according to the request's content type.
     let mut forms = BlankForms::new();
+    let headers = RequestHeaders::backed(header_ranges);
 
-    if let Some(content_type) = headers
-        .get(HTTP_CONTENT_TYPE_HEADER)
-        .and_then(|values| values.first())
-    {
+    if let Some(content_type) = headers.first_value(Some(&backing), HTTP_CONTENT_TYPE_HEADER) {
         let media_type = content_type.split(';').next().unwrap_or("").trim();
 
         if media_type.eq_ignore_ascii_case(CONTENT_TYPE_FORM_URLENCODED) {
-            forms = parse_urlencoded(&body).map_err(|_| HTTP_BAD_REQUEST)?;
+            forms = parse_urlencoded(&request[body_range.clone()]).map_err(|_| HTTP_BAD_REQUEST)?;
         } else if media_type.eq_ignore_ascii_case(CONTENT_TYPE_MULTIPART_FORM_DATA) {
-            forms = parse_multipart_form(&body, content_type).map_err(|_| HTTP_BAD_REQUEST)?;
+            forms = parse_multipart_form(&request[body_range.clone()], content_type)
+                .map_err(|_| HTTP_BAD_REQUEST)?;
         }
     }
 
     Ok(ParsedRequest {
         request: BlankReq {
-            method: method.to_string(),
-            route: path.to_string(),
+            method: RequestText::Backed(method_range),
+            route: RequestText::Backed(route_range),
             params: HashMap::new(),
-            version: version.to_string(),
+            version: RequestText::Backed(version_range),
             headers,
-            body,
+            body: RequestBytes::Backed(body_range),
+            backing: Some(backing),
             query,
             forms,
             state: RequestState::default(),
@@ -4830,113 +5055,115 @@ fn handle_connection(
                 break;
             }
         };
-        let is_head_request = pending[..request_length].starts_with(b"HEAD ");
+        let backing = Arc::new(std::mem::take(&mut pending));
+        let is_head_request = backing[..request_length].starts_with(b"HEAD ");
 
-        let (response, keep_alive) = match parse_http_request(&pending[..request_length]) {
-            Ok(mut request) => {
-                request.request.state = RequestState(state.clone());
-                let keep_alive = request_is_persistent(&request.request)
-                    && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
+        let (response, keep_alive) =
+            match parse_http_request_backed(Arc::clone(&backing), request_length) {
+                Ok(mut request) => {
+                    request.request.state = RequestState(state.clone());
+                    let keep_alive = request_is_persistent(&request.request)
+                        && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
 
-                let mut out = BlankRes::new();
-                let groups = middleware.groups_for_path(&request.request.route);
-                let mut short_circuit = false;
+                    let mut out = BlankRes::new();
+                    let groups = middleware.groups_for_path(request.request.route());
+                    let mut short_circuit = false;
 
-                for hook in &middleware.before {
-                    if hook(&request.request, &mut out) {
-                        short_circuit = true;
-                        break;
+                    for hook in &middleware.before {
+                        if hook(&request.request, &mut out) {
+                            short_circuit = true;
+                            break;
+                        }
                     }
-                }
-                if !short_circuit {
-                    'groups: for group in &groups {
-                        for hook in &group.before {
-                            if hook(&request.request, &mut out) {
-                                short_circuit = true;
-                                break 'groups;
+                    if !short_circuit {
+                        'groups: for group in &groups {
+                            for hook in &group.before {
+                                if hook(&request.request, &mut out) {
+                                    short_circuit = true;
+                                    break 'groups;
+                                }
                             }
                         }
                     }
-                }
 
-                if !short_circuit {
-                    match routes.resolve(&request.request.route, request.request.method()) {
-                        Ok(RouteMatch::View { view, params }) => {
-                            request.request.params = params;
-                            view(&request.request, &mut out);
-                        }
-                        Ok(RouteMatch::AsyncView { params, .. }) => {
-                            request.request.params = params;
-                            out.status(HTTP_NOT_IMPLEMENTED).text(BODY_NOT_IMPLEMENTED);
-                        }
-                        Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
-                            request.request.params = params;
-                            out.method_not_allowed()
-                                .set_header("Allow", allowed.join(", "));
-                        }
-                        Ok(RouteMatch::NotFound) => {
-                            out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
-                        }
-                        Err(()) => {
-                            out.bad_request();
+                    if !short_circuit {
+                        match routes.resolve(request.request.route(), request.request.method()) {
+                            Ok(RouteMatch::View { view, params }) => {
+                                request.request.params = params;
+                                view(&request.request, &mut out);
+                            }
+                            Ok(RouteMatch::AsyncView { params, .. }) => {
+                                request.request.params = params;
+                                out.status(HTTP_NOT_IMPLEMENTED).text(BODY_NOT_IMPLEMENTED);
+                            }
+                            Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                                request.request.params = params;
+                                out.method_not_allowed()
+                                    .set_header("Allow", allowed.join(", "));
+                            }
+                            Ok(RouteMatch::NotFound) => {
+                                out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                            }
+                            Err(()) => {
+                                out.bad_request();
+                            }
                         }
                     }
-                }
 
-                for group in groups.iter().rev() {
-                    for hook in &group.after {
+                    for group in groups.iter().rev() {
+                        for hook in &group.after {
+                            hook(&request.request, &mut out);
+                        }
+                    }
+                    for hook in &middleware.after {
                         hook(&request.request, &mut out);
                     }
-                }
-                for hook in &middleware.after {
-                    hook(&request.request, &mut out);
-                }
 
-                let connection = if keep_alive {
-                    "keep-alive"
-                } else {
-                    HTTP_CONNECTION_CLOSE
-                };
-                (
-                    http_return!(
-                        out.status,
-                        out.body.content(),
-                        out.response_content_type(),
-                        &out.headers,
-                        !is_head_request,
-                        connection
-                    ),
-                    keep_alive,
-                )
-            }
-            Err(status) => {
-                let body = match status {
-                    HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
-                    HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
-                    HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
-                    HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
-                    HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
-                    _ => BODY_REQUEST_ERROR,
-                };
+                    let connection = if keep_alive {
+                        "keep-alive"
+                    } else {
+                        HTTP_CONNECTION_CLOSE
+                    };
+                    (
+                        http_return!(
+                            out.status,
+                            out.body.content(),
+                            out.response_content_type(),
+                            &out.headers,
+                            !is_head_request,
+                            connection
+                        ),
+                        keep_alive,
+                    )
+                }
+                Err(status) => {
+                    let body = match status {
+                        HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                        HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                        HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                        HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                        HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                        _ => BODY_REQUEST_ERROR,
+                    };
 
-                (
-                    http_return!(
-                        status,
-                        body.as_bytes(),
-                        CONTENT_TYPE_TEXT,
-                        &HashMap::<String, Vec<String>>::new(),
-                        !is_head_request
-                    ),
-                    false,
-                )
-            }
-        };
+                    (
+                        http_return!(
+                            status,
+                            body.as_bytes(),
+                            CONTENT_TYPE_TEXT,
+                            &HashMap::<String, Vec<String>>::new(),
+                            !is_head_request
+                        ),
+                        false,
+                    )
+                }
+            };
 
         // A failed client write ends this connection worker.
         if write_all_timeout(&mut client, &response).is_err() || !keep_alive {
             break;
         }
-        pending.drain(..request_length);
+        pending = reuse_request_buffer(backing, request_length);
     }
 
     let _ = client.shutdown(Shutdown::Both);
@@ -4979,105 +5206,107 @@ async fn handle_connection_rt(
                 return;
             }
         };
-        let is_head_request = pending[..request_length].starts_with(b"HEAD ");
+        let backing = Arc::new(std::mem::take(&mut pending));
+        let is_head_request = backing[..request_length].starts_with(b"HEAD ");
 
-        let (response, keep_alive) = match parse_http_request(&pending[..request_length]) {
-            Ok(mut request) => {
-                request.request.state = RequestState(state.clone());
-                let keep_alive = request_is_persistent(&request.request)
-                    && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
-                let mut out = BlankRes::new();
-                let groups = middleware.groups_for_path(&request.request.route);
-                let mut short_circuit = false;
+        let (response, keep_alive) =
+            match parse_http_request_backed(Arc::clone(&backing), request_length) {
+                Ok(mut request) => {
+                    request.request.state = RequestState(state.clone());
+                    let keep_alive = request_is_persistent(&request.request)
+                        && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
+                    let mut out = BlankRes::new();
+                    let groups = middleware.groups_for_path(request.request.route());
+                    let mut short_circuit = false;
 
-                for hook in &middleware.before {
-                    if hook(&request.request, &mut out) {
-                        short_circuit = true;
-                        break;
+                    for hook in &middleware.before {
+                        if hook(&request.request, &mut out) {
+                            short_circuit = true;
+                            break;
+                        }
                     }
-                }
-                if !short_circuit {
-                    'groups: for group in &groups {
-                        for hook in &group.before {
-                            if hook(&request.request, &mut out) {
-                                short_circuit = true;
-                                break 'groups;
+                    if !short_circuit {
+                        'groups: for group in &groups {
+                            for hook in &group.before {
+                                if hook(&request.request, &mut out) {
+                                    short_circuit = true;
+                                    break 'groups;
+                                }
                             }
                         }
                     }
-                }
 
-                if !short_circuit {
-                    match routes.resolve(&request.request.route, request.request.method()) {
-                        Ok(RouteMatch::View { view, params }) => {
-                            request.request.params = params;
-                            view(&request.request, &mut out);
-                        }
-                        Ok(RouteMatch::AsyncView { view, params }) => {
-                            request.request.params = params;
-                            out = view(request.request.clone(), out).await;
-                        }
-                        Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
-                            request.request.params = params;
-                            out.method_not_allowed()
-                                .set_header("Allow", allowed.join(", "));
-                        }
-                        Ok(RouteMatch::NotFound) => {
-                            out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
-                        }
-                        Err(()) => {
-                            out.bad_request();
+                    if !short_circuit {
+                        match routes.resolve(request.request.route(), request.request.method()) {
+                            Ok(RouteMatch::View { view, params }) => {
+                                request.request.params = params;
+                                view(&request.request, &mut out);
+                            }
+                            Ok(RouteMatch::AsyncView { view, params }) => {
+                                request.request.params = params;
+                                out = view(request.request.clone(), out).await;
+                            }
+                            Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                                request.request.params = params;
+                                out.method_not_allowed()
+                                    .set_header("Allow", allowed.join(", "));
+                            }
+                            Ok(RouteMatch::NotFound) => {
+                                out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                            }
+                            Err(()) => {
+                                out.bad_request();
+                            }
                         }
                     }
-                }
 
-                for group in groups.iter().rev() {
-                    for hook in &group.after {
+                    for group in groups.iter().rev() {
+                        for hook in &group.after {
+                            hook(&request.request, &mut out);
+                        }
+                    }
+                    for hook in &middleware.after {
                         hook(&request.request, &mut out);
                     }
-                }
-                for hook in &middleware.after {
-                    hook(&request.request, &mut out);
-                }
 
-                let connection = if keep_alive {
-                    "keep-alive"
-                } else {
-                    HTTP_CONNECTION_CLOSE
-                };
-                (
-                    http_return!(
-                        out.status,
-                        out.body.content(),
-                        out.response_content_type(),
-                        &out.headers,
-                        !is_head_request,
-                        connection
-                    ),
-                    keep_alive,
-                )
-            }
-            Err(status) => {
-                let body = match status {
-                    HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
-                    HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
-                    HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
-                    HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
-                    HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
-                    _ => BODY_REQUEST_ERROR,
-                };
-                (
-                    http_return!(
-                        status,
-                        body.as_bytes(),
-                        CONTENT_TYPE_TEXT,
-                        &HashMap::<String, Vec<String>>::new(),
-                        !is_head_request
-                    ),
-                    false,
-                )
-            }
-        };
+                    let connection = if keep_alive {
+                        "keep-alive"
+                    } else {
+                        HTTP_CONNECTION_CLOSE
+                    };
+                    (
+                        http_return!(
+                            out.status,
+                            out.body.content(),
+                            out.response_content_type(),
+                            &out.headers,
+                            !is_head_request,
+                            connection
+                        ),
+                        keep_alive,
+                    )
+                }
+                Err(status) => {
+                    let body = match status {
+                        HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                        HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                        HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                        HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                        HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                        _ => BODY_REQUEST_ERROR,
+                    };
+                    (
+                        http_return!(
+                            status,
+                            body.as_bytes(),
+                            CONTENT_TYPE_TEXT,
+                            &HashMap::<String, Vec<String>>::new(),
+                            !is_head_request
+                        ),
+                        false,
+                    )
+                }
+            };
 
         let write = client.write_all(&response);
         if !matches!(
@@ -5089,7 +5318,7 @@ async fn handle_connection_rt(
         {
             return;
         }
-        pending.drain(..request_length);
+        pending = reuse_request_buffer(backing, request_length);
     }
 }
 

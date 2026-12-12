@@ -1856,6 +1856,42 @@ macro_rules! server_tests {
         }
 
         #[test]
+        fn server_reuses_pipelined_bytes_when_a_request_clone_is_retained() {
+            let (retained_sender, retained_receiver) = std::sync::mpsc::channel();
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .route_func("/copy", move |request, response: &mut BlankRes| {
+                    retained_sender.send(request.clone()).unwrap();
+                    response.text(request.route());
+                })
+                .route_func("/next", replacement_view);
+            let handle = server.serve_async().unwrap();
+
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"GET /copy HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                      GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+
+            let first = read_http_response(&mut client);
+            assert!(first.ends_with("/copy"));
+            let retained = retained_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(retained.route(), "/copy");
+            let second = read_http_response(&mut client);
+            assert!(second.ends_with("Replacement response"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
         fn server_http_10_keep_alive_requires_explicit_opt_in() {
             let mut server = Blank::new();
             server.host("127.0.0.1").port(0).route_func("/", test_view);

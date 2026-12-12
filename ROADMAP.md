@@ -54,7 +54,7 @@ only after all their steps are green.
 ## Milestone 4: HTTP performance and correctness
 
 - [x] Add HTTP/1.1 keep-alive, idle timeout, per-connection request cap, and pipelining.
-- [ ] Parse requests using borrowed data over a reusable per-connection buffer while
+- [x] Parse requests using borrowed data over a reusable per-connection buffer while
   preserving public getter signatures.
 - [ ] Support chunked request bodies and streaming responses.
 - [ ] Add Server-Sent Events.
@@ -174,6 +174,11 @@ only after all their steps are green.
 - Registered handlers are stored as `Arc<dyn Fn + Send + Sync>` so cloned router
   snapshots share captures. `BlankView` remains the function-pointer alias accepted by
   route builders; registration APIs are generic over thread-safe `'static` closures.
+- HTTP request-line fields, headers, and body are represented by ranges into a shared
+  per-connection buffer. Header maps are materialized lazily for map-based access;
+  simple header lookups scan the ranges directly. The server recovers the buffer after
+  dispatch when no handler retained a request clone, and copies only pipelined bytes
+  when a clone keeps the backing allocation alive.
 - Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
   request context; `BlankReq::state<T>()` returns `None` when absent or requested with
   a different concrete type.
