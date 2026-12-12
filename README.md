@@ -38,7 +38,12 @@ cargo add blank-web@latest
 
 ### About
 
-This project implements its own coroutines, it doesn't use **Tokio** at all!
+Blank currently uses a blocking `TcpListener` accept loop and a bounded pool of
+operating-system worker threads (up to 1,024 active connections). Request handlers are
+synchronous, each connection serves one request, and the response closes the connection.
+`serve_async()` runs the blocking server on a background OS thread; it does not provide
+Rust `async`/`await` or a coroutine runtime. The runtime described in the roadmap has
+not landed yet.
 
 DX is **delightful**, and amazing, try it out and see!
 

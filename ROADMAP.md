@@ -14,7 +14,7 @@ only after all their steps are green.
 ## Milestone 1: Housekeeping
 
 - [x] Fix the malformed package author entry in `Cargo.toml`.
-- [ ] Correct the README's coroutine claim to describe the blocking listener and
+- [x] Correct the README's coroutine claim to describe the blocking listener and
   bounded OS-thread worker pool.
 - [ ] Convert the repository into a Cargo workspace with `blank-web`,
   `blank-macros`, `blank-orm`, `blank-redis`, and `blank-tls`; create empty,
