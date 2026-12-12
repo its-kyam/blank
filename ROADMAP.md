@@ -59,7 +59,7 @@ only after all their steps are green.
 - [x] Decode chunked request bodies with framing and size validation.
 - [x] Add chunked streaming responses through `BlankRes::stream`.
 - [x] Add Server-Sent Events.
-- [ ] Add static file serving with MIME types, ETag, conditional requests, dates,
+- [x] Add static file serving with MIME types, ETag, conditional requests, dates,
   ranges, and traversal protection.
 - [ ] Add gzip/deflate response compression behind a feature.
 - [ ] Add graceful shutdown, body/header limits, and slowloris protection.
@@ -192,6 +192,10 @@ only after all their steps are green.
 - `BlankRes::sse` is a data-only SSE convenience over the chunked stream API. Each
   iterator item is one event, embedded CR/LF boundaries become multiple `data:` lines,
   and responses set `text/event-stream; charset=utf-8` plus `Cache-Control: no-cache`.
+- Static directory mounts use canonicalized root containment and reject parent or
+  absolute path components. Files support an index.html fallback, extension MIME
+  guessing, FNV ETags, HTTP dates, If-None-Match/If-Modified-Since, and one inclusive
+  bytes range. Outside-root symlinks and unsatisfiable ranges return 404/416.
 - Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
   request context; `BlankReq::state<T>()` returns `None` when absent or requested with
   a different concrete type.

@@ -98,16 +98,17 @@ use crate::constants::{
     HTTP_INTERNAL_SERVER_ERROR, HTTP_LINE_END, HTTP_METHOD_DELETE, HTTP_METHOD_GET,
     HTTP_METHOD_HEAD, HTTP_METHOD_NOT_ALLOWED, HTTP_METHOD_OPTIONS, HTTP_METHOD_PATCH,
     HTTP_METHOD_POST, HTTP_METHOD_PUT, HTTP_MOVED_PERMANENTLY, HTTP_NO_CONTENT, HTTP_NOT_FOUND,
-    HTTP_NOT_IMPLEMENTED, HTTP_OK, HTTP_PAYLOAD_TOO_LARGE, HTTP_REQUEST_TIMEOUT,
-    HTTP_REQUEST_TIMEOUT_MS, HTTP_RESPONSE_CONNECTION, HTTP_RESPONSE_CONTENT_LENGTH,
-    HTTP_RESPONSE_CONTENT_TYPE, HTTP_RESPONSE_LOCATION, HTTP_RESPONSE_SET_COOKIE,
-    HTTP_RESPONSE_VERSION, HTTP_SERVICE_UNAVAILABLE, HTTP_TOO_MANY_REQUESTS,
-    HTTP_TRANSFER_ENCODING_HEADER, HTTP_UNAUTHORIZED, HTTP_VERSION_NOT_SUPPORTED,
-    HTTP_WRITE_TIMEOUT_MS, LOCALHOST, MAX_ACTIVE_CONNECTIONS, MAX_FORM_FIELD_SIZE, MAX_FORM_FIELDS,
-    MAX_HTTP_BODY_SIZE, MAX_HTTP_HEADER_SIZE, MULTIPART_BOUNDARY_PARAMETER,
-    MULTIPART_BOUNDARY_PREFIX, MULTIPART_FILENAME_PARAMETER, MULTIPART_FINAL_MARKER,
-    MULTIPART_NAME_PARAMETER, REAL_HTTP_METHODS, SERVER_THREAD_NAME, SERVER_WAKE_TIMEOUT_MS,
-    SUPPORTED_HTTP_METHODS, SUPPORTED_HTTP_VERSIONS,
+    HTTP_NOT_IMPLEMENTED, HTTP_NOT_MODIFIED, HTTP_OK, HTTP_PARTIAL_CONTENT, HTTP_PAYLOAD_TOO_LARGE,
+    HTTP_RANGE_NOT_SATISFIABLE, HTTP_REQUEST_TIMEOUT, HTTP_REQUEST_TIMEOUT_MS,
+    HTTP_RESPONSE_CONNECTION, HTTP_RESPONSE_CONTENT_LENGTH, HTTP_RESPONSE_CONTENT_TYPE,
+    HTTP_RESPONSE_LOCATION, HTTP_RESPONSE_SET_COOKIE, HTTP_RESPONSE_VERSION,
+    HTTP_SERVICE_UNAVAILABLE, HTTP_TOO_MANY_REQUESTS, HTTP_TRANSFER_ENCODING_HEADER,
+    HTTP_UNAUTHORIZED, HTTP_VERSION_NOT_SUPPORTED, HTTP_WRITE_TIMEOUT_MS, LOCALHOST,
+    MAX_ACTIVE_CONNECTIONS, MAX_FORM_FIELD_SIZE, MAX_FORM_FIELDS, MAX_HTTP_BODY_SIZE,
+    MAX_HTTP_HEADER_SIZE, MULTIPART_BOUNDARY_PARAMETER, MULTIPART_BOUNDARY_PREFIX,
+    MULTIPART_FILENAME_PARAMETER, MULTIPART_FINAL_MARKER, MULTIPART_NAME_PARAMETER,
+    REAL_HTTP_METHODS, SERVER_THREAD_NAME, SERVER_WAKE_TIMEOUT_MS, SUPPORTED_HTTP_METHODS,
+    SUPPORTED_HTTP_VERSIONS,
 };
 use crate::router::{RouteMatch, Router, async_handler};
 #[cfg(target_os = "linux")]
@@ -118,15 +119,18 @@ use crate::runtime::net::TcpStream as RuntimeTcpStream;
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
+use std::fs;
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
 type SharedState = Arc<dyn Any + Send + Sync + 'static>;
@@ -2754,7 +2758,7 @@ macro_rules! http_return {
 
         // Finish the headers and append the response body.
         response.extend_from_slice(HTTP_LINE_END);
-        if include_body {
+        if include_body && !$res_code.starts_with("204 ") && !$res_code.starts_with("304 ") {
             response.extend_from_slice(content);
         }
 
@@ -2979,6 +2983,53 @@ impl Blank {
     pub fn state<T: Any + Send + Sync + 'static>(&mut self, state: T) -> &mut Self {
         self.state = Some(Arc::new(state));
         self
+    }
+
+    /// Mounts a directory at a URL prefix and serves regular files securely.
+    ///
+    /// Files are resolved beneath the canonicalized directory root. Absolute paths,
+    /// parent segments, NUL bytes, and symlinks escaping the root are rejected. The
+    /// response includes a guessed content type, ETag, Last-Modified, Accept-Ranges,
+    /// If-None-Match, If-Modified-Since, and single-range `bytes=start-end` support.
+    ///
+    /// A directory request resolves `index.html`. Missing, inaccessible, or unsafe
+    /// paths return `404 Not Found`; invalid ranges return `416 Range Not Satisfiable`.
+    /// HEAD falls back to GET and strips the response body.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use blank_web::Blank;
+    /// let mut app = Blank::new();
+    /// app.static_dir("/assets", "./public");
+    /// app.serve().unwrap();
+    /// ```
+    pub fn static_dir<P: AsRef<Path>>(&mut self, prefix: &str, root: P) -> &mut Self {
+        let prefix = normalize_route(prefix);
+        let root = fs::canonicalize(root.as_ref()).unwrap_or_else(|_| root.as_ref().to_path_buf());
+        let exact = prefix.clone();
+        let pattern = if prefix == "/" {
+            "/*path".to_string()
+        } else {
+            format!("{prefix}/*path")
+        };
+
+        let exact_root = root.clone();
+        self.get(&exact, move |request, response| {
+            serve_static_request(request, response, &exact_root, "");
+        });
+
+        let pattern_root = root;
+        self.get(&pattern, move |request, response| {
+            let path = request.param("path").unwrap_or("");
+            serve_static_request(request, response, &pattern_root, path);
+        });
+        self
+    }
+
+    /// Alias for [`Blank::static_dir`] with a plural name for directory mounts.
+    pub fn static_files<P: AsRef<Path>>(&mut self, prefix: &str, root: P) -> &mut Self {
+        self.static_dir(prefix, root)
     }
 
     /// Registers a global before hook.
@@ -4709,6 +4760,265 @@ fn write_all_timeout(client: &mut TcpStream, content: &[u8]) -> io::Result<()> {
 /// - No Content-Length selects zero-length framing.
 /// - `Transfer-Encoding: chunked` selects chunked framing.
 /// - Duplicate lengths, invalid numbers, malformed lines, or conflicting framing fail.
+fn static_mime_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json",
+        "txt" | "log" => "text/plain; charset=utf-8",
+        "xml" => "application/xml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "wasm" => "application/wasm",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn fnv_etag(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("\"{hash:016x}\"")
+}
+
+fn civil_from_unix_seconds(seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (seconds / 86_400) as i64;
+    let time = seconds % 86_400;
+    let hour = time / 3600;
+    let minute = (time % 3600) / 60;
+    let second = time % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (
+        year,
+        month as u32,
+        day as u32,
+        hour as u32,
+        minute as u32,
+        second as u32,
+    )
+}
+
+fn format_http_date(seconds: u64) -> String {
+    let (year, month, day, hour, minute, second) = civil_from_unix_seconds(seconds);
+    let unix_days = (seconds / 86_400) as i64;
+    let weekday =
+        ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][((unix_days % 7 + 7) % 7) as usize];
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    format!(
+        "{weekday}, {:02} {} {} {:02}:{:02}:{:02} GMT",
+        day,
+        month_name[(month - 1) as usize],
+        year,
+        hour,
+        minute,
+        second
+    )
+}
+
+fn last_modified(metadata: &fs::Metadata) -> Option<String> {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| format_http_date(duration.as_secs()))
+}
+
+fn safe_static_path(root: &Path, relative: &str) -> Option<PathBuf> {
+    let relative = relative.replace('\\', "/");
+    let mut candidate = root.to_path_buf();
+    for component in relative.split('/') {
+        if component.is_empty() {
+            continue;
+        }
+        match component {
+            "." => {}
+            ".." => return None,
+            _ => candidate.push(component),
+        }
+    }
+    Some(candidate)
+}
+
+fn parse_byte_range(value: &str, length: usize) -> Option<(usize, usize)> {
+    if length == 0 || value.contains(',') {
+        return None;
+    }
+    let value = value.strip_prefix("bytes=")?.trim();
+    let (start, end) = value.split_once('-')?;
+    if start.is_empty() {
+        let suffix = end.parse::<usize>().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let start = length.saturating_sub(suffix);
+        return Some((start, length - 1));
+    }
+    let start = start.parse::<usize>().ok()?;
+    if !end.is_empty() {
+        let end = end.parse::<usize>().ok()?.min(length - 1);
+        if start <= end {
+            Some((start, end))
+        } else {
+            None
+        }
+    } else if start < length {
+        Some((start, length - 1))
+    } else {
+        None
+    }
+}
+
+fn if_none_match_matches(value: &str, etag: &str) -> bool {
+    value.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || candidate == etag
+    })
+}
+
+fn serve_static_request(request: &BlankReq, response: &mut BlankRes, root: &Path, relative: &str) {
+    let Some(mut path) = safe_static_path(root, relative) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+
+    let Ok(canonical_root) = fs::canonicalize(root) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+
+    let Ok(mut canonical_path) = fs::canonicalize(&path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    if !canonical_path.starts_with(&canonical_root) {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    }
+
+    let Ok(metadata) = fs::metadata(&canonical_path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    if metadata.is_dir() {
+        path = canonical_path.join("index.html");
+        canonical_path = match fs::canonicalize(&path) {
+            Ok(path) => path,
+            Err(_) => {
+                response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                return;
+            }
+        };
+        if !canonical_path.starts_with(&canonical_root) {
+            response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+            return;
+        }
+    }
+
+    let Ok(metadata) = fs::metadata(&canonical_path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    if !metadata.is_file() {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    }
+
+    let Ok(bytes) = fs::read(&canonical_path) else {
+        response.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+        return;
+    };
+    let etag = fnv_etag(&bytes);
+    if request
+        .header("If-None-Match")
+        .is_some_and(|value| if_none_match_matches(value, &etag))
+    {
+        response.status(HTTP_NOT_MODIFIED).text("");
+        response.set_header("ETag", etag);
+        if let Some(date) = last_modified(&metadata) {
+            response.set_header("Last-Modified", date);
+        }
+        return;
+    }
+
+    let modified = last_modified(&metadata);
+    if let (Some(expected), Some(actual)) =
+        (request.header("If-Modified-Since"), modified.as_deref())
+        && expected.trim() == actual
+    {
+        response.status(HTTP_NOT_MODIFIED).text("");
+        response.set_header("ETag", etag);
+        response.set_header("Last-Modified", actual);
+        return;
+    }
+
+    response
+        .status(HTTP_OK)
+        .binary(bytes.clone())
+        .content_type(static_mime_type(&canonical_path))
+        .set_header("ETag", etag)
+        .set_header("Accept-Ranges", "bytes");
+    if let Some(date) = modified {
+        response.set_header("Last-Modified", date);
+    }
+
+    if let Some(range) = request.header("Range") {
+        match parse_byte_range(range, bytes.len()) {
+            Some((start, end)) => {
+                response
+                    .status(HTTP_PARTIAL_CONTENT)
+                    .binary(bytes[start..=end].to_vec())
+                    .content_type(static_mime_type(&canonical_path))
+                    .set_header(
+                        "Content-Range",
+                        format!("bytes {}-{}/{}", start, end, bytes.len()),
+                    );
+            }
+            None => {
+                response
+                    .status(HTTP_RANGE_NOT_SATISFIABLE)
+                    .set_header("Content-Range", format!("bytes */{}", bytes.len()))
+                    .text("Range Not Satisfiable");
+            }
+        }
+    }
+}
+
 fn request_body_metadata(header: &[u8]) -> Result<RequestBodyMetadata, RequestReadError> {
     let header_text = std::str::from_utf8(header).map_err(|_| RequestReadError::BadRequest)?;
     let mut content_length = None;

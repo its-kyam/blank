@@ -47,7 +47,9 @@ runtime. Both the blocking server and Linux `serve_rt()` cap each connection at 
 requests with a 15-second idle timeout. HTTP/1.0 connections close by default and
 persist only when requested. Requests may use `Content-Length` or chunked transfer
 encoding; `BlankRes::stream` sends response chunks without buffering the full body, and
-`BlankRes::sse` formats data-only Server-Sent Events.
+`BlankRes::sse` formats data-only Server-Sent Events. `Blank::static_dir` mounts regular
+files with MIME guessing, ETags, Last-Modified, conditional requests, ranges, and
+canonical-root traversal/symlink protection.
 
 The runtime uses Rust's stackless `async`/`await` futures with Blank's own configurable,
 multi-threaded executor, work stealing, timers, and blocking-work pool. On Linux,

@@ -143,6 +143,8 @@ macro_rules! server_tests {
         use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
         use std::thread;
         use std::time::{Duration, Instant};
+        use std::fs;
+        use std::path::Path;
 
         // use super for crate imports and private server items
         use super::{
@@ -151,7 +153,7 @@ macro_rules! server_tests {
             loopback_address, normalize_route, parse_http_request, parse_multipart_form,
             parse_urlencoded, read_http_request, read_http_request_buffered, reap_workers,
             request_body_metadata, url_decode,
-            scan_chunked_body,
+            scan_chunked_body, parse_byte_range, safe_static_path, static_mime_type,
             write_service_unavailable,
             Blank, BlankBody, BlankForms, BlankHTML, BlankJSON, BlankReq,
             BlankRes, BlankServer, BlankText, BlankView, RequestBodyFraming,
@@ -1373,6 +1375,128 @@ macro_rules! server_tests {
         }
 
         // Tests whether binary responses preserve every byte over TCP.
+        #[test]
+        fn server_static_file_test() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!("blank-static-{nonce}"));
+            fs::create_dir_all(root.join("nested")).unwrap();
+            fs::write(root.join("index.html"), b"<h1>Index</h1>").unwrap();
+            fs::write(root.join("nested/test.txt"), b"hello world").unwrap();
+
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .static_dir("/assets", &root);
+            let handle = server.serve_async().unwrap();
+
+            let full = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&full, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&full[..header_end]).unwrap();
+            assert!(headers.contains("Content-Type: text/plain; charset=utf-8"));
+            assert!(headers.contains("etag: \""));
+            assert!(headers.contains("accept-ranges: bytes"));
+            assert_eq!(&full[header_end + 4..], b"hello world");
+
+            let etag_line = headers
+                .lines()
+                .find(|line| line.to_ascii_lowercase().starts_with("etag:"))
+                .unwrap();
+            let etag = etag_line.split_once(':').unwrap().1.trim();
+
+            let conditional = send_raw_request(
+                handle.local_addr(),
+                format!(
+                    "GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            assert!(conditional.starts_with(b"HTTP/1.1 304 Not Modified\r\n"));
+            assert_eq!(&conditional[find_bytes(&conditional, b"\r\n\r\n").unwrap() + 4..], b"");
+
+            let index = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(index.ends_with(b"<h1>Index</h1>"));
+
+            let head = send_raw_request(
+                handle.local_addr(),
+                b"HEAD /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let head_end = find_bytes(&head, b"\r\n\r\n").unwrap();
+            assert!(head.starts_with(b"HTTP/1.1 200 OK\r\n"));
+            assert_eq!(&head[head_end + 4..], b"");
+
+            let range = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=6-10\r\n\r\n",
+            );
+            let range_end = find_bytes(&range, b"\r\n\r\n").unwrap();
+            let range_headers = std::str::from_utf8(&range[..range_end]).unwrap();
+            assert!(range_headers.contains("HTTP/1.1 206 Partial Content"));
+            assert!(range_headers.contains("content-range: bytes 6-10/11"));
+            assert_eq!(&range[range_end + 4..], b"world");
+
+            let unsatisfied = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/nested/test.txt HTTP/1.1\r\nHost: localhost\r\nRange: bytes=99-\r\n\r\n",
+            );
+            assert!(unsatisfied.starts_with(b"HTTP/1.1 416 Range Not Satisfiable\r\n"));
+
+            let traversal = send_raw_request(
+                handle.local_addr(),
+                b"GET /assets/../Cargo.toml HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(traversal.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+
+            #[cfg(unix)]
+            {
+                let outside = root.with_file_name(format!(
+                    "{}-outside",
+                    root.file_name().unwrap().to_string_lossy()
+                ));
+                fs::write(&outside, b"outside").unwrap();
+                std::os::unix::fs::symlink(&outside, root.join("nested/link.txt")).unwrap();
+                let escaped = send_raw_request(
+                    handle.local_addr(),
+                    b"GET /assets/nested/link.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                );
+                assert!(escaped.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+                fs::remove_file(outside).unwrap();
+            }
+
+            handle.async_stop().unwrap();
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn static_file_helper_tests() {
+            assert_eq!(static_mime_type(Path::new("style.css")), "text/css; charset=utf-8");
+            assert_eq!(static_mime_type(Path::new("image.PNG")), "image/png");
+            assert_eq!(parse_byte_range("bytes=2-5", 10), Some((2, 5)));
+            assert_eq!(parse_byte_range("bytes=8-", 10), Some((8, 9)));
+            assert_eq!(parse_byte_range("bytes=-3", 10), Some((7, 9)));
+            assert_eq!(parse_byte_range("bytes=10-", 10), None);
+            assert_eq!(parse_byte_range("bytes=5-2", 10), None);
+
+            let root = std::env::temp_dir().join(format!(
+                "blank-static-safe-{}",
+                std::process::id()
+            ));
+            let _ = fs::create_dir_all(&root);
+            assert!(safe_static_path(&root, "sub/file.txt").is_some());
+            assert!(safe_static_path(&root, "../Cargo.toml").is_none());
+            assert!(safe_static_path(&root, "..\\Cargo.toml").is_none());
+            let _ = fs::remove_dir_all(&root);
+        }
+
         #[test]
         fn server_binary_response_test() {
             let response = run_http_bytes_test(

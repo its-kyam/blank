@@ -812,6 +812,12 @@ pub const HTTP_CREATED: &str = "201 Created";
 /// communicates the no-content response semantics through the status code itself.
 pub const HTTP_NO_CONTENT: &str = "204 No Content";
 
+/// The HTTP status-line value for a `206 Partial Content` response.
+pub const HTTP_PARTIAL_CONTENT: &str = "206 Partial Content";
+
+/// The HTTP status-line value for a `304 Not Modified` response.
+pub const HTTP_NOT_MODIFIED: &str = "304 Not Modified";
+
 /// The HTTP status-line value for a `301 Moved Permanently` redirect response.
 ///
 /// The value is `301 Moved Permanently`. It indicates that the requested resource has moved
@@ -902,6 +908,9 @@ pub const HTTP_REQUEST_TIMEOUT: &str = "408 Request Timeout";
 /// identifier retains the existing name `HTTP_PAYLOAD_TOO_LARGE` while its stored reason
 /// phrase is `Content Too Large`.
 pub const HTTP_PAYLOAD_TOO_LARGE: &str = "413 Content Too Large";
+
+/// The HTTP status-line value for a `416 Range Not Satisfiable` response.
+pub const HTTP_RANGE_NOT_SATISFIABLE: &str = "416 Range Not Satisfiable";
 
 /// The HTTP status-line value for a `429 Too Many Requests` response.
 ///
