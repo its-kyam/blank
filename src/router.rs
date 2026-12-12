@@ -52,6 +52,7 @@ pub(crate) enum RouteMatch {
         view: Handler,
         params: HashMap<String, String>,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AsyncView {
         view: AsyncHandler,
         params: HashMap<String, String>,

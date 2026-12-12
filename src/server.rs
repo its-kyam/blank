@@ -122,14 +122,18 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type SharedState = Arc<dyn Any + Send + Sync + 'static>;
 
+#[cfg(target_os = "linux")]
 struct ActiveConnection(Arc<AtomicUsize>);
 
+#[cfg(target_os = "linux")]
 impl Drop for ActiveConnection {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);

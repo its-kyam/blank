@@ -45,7 +45,8 @@ only after all their steps are green.
 - [x] Support asynchronous and synchronous handlers; run synchronous handlers on the
   executor and document blocking-work guidance.
 - [x] Add `Blank::serve_rt()` without changing `serve()`.
-- [ ] Add kqueue and Windows reactor backends behind the same trait.
+- [x] Add a kqueue reactor backend for macOS and BSD targets behind the reactor trait.
+- [ ] Add a Windows IOCP reactor backend behind the reactor trait.
 - [ ] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
   in-flight requests; run Miri on feasible non-syscall code.
 - [ ] Update README to describe the implemented runtime accurately.
@@ -205,3 +206,7 @@ only after all their steps are green.
   tasks to the executor, and retains the legacy `serve` behavior unchanged. The current
   implementation is Linux-only; other targets return a named unsupported-runtime code
   until their reactor backends are implemented.
+- The kqueue backend uses `EV_CLEAR` filters for edge-triggered readiness, aggregates
+  read/write events, and shares the timer-wheel implementation with epoll. It is
+  compile-checked for macOS; the socket driver and `serve_rt` remain Linux-only until
+  platform-specific wake integration is complete.

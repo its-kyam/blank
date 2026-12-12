@@ -40,16 +40,54 @@ pub(crate) trait Reactor {
 
 #[cfg(target_os = "linux")]
 mod epoll;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+mod kqueue;
 
 #[cfg(target_os = "linux")]
 pub(crate) use epoll::{EpollReactor, EpollWaker};
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub(crate) use kqueue::KqueueReactor;
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new_reactor() -> io::Result<Box<dyn Reactor>> {
     Ok(Box::new(EpollReactor::new()?))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+pub(crate) fn new_reactor() -> io::Result<Box<dyn Reactor>> {
+    Ok(Box::new(KqueueReactor::new()?))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
 pub(crate) fn new_reactor() -> io::Result<Box<dyn Reactor>> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
