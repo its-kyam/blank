@@ -1,11 +1,30 @@
 [package]
 name = "blank-web"
-description = "A lightning-fast web framework where DX is as important as UX, Self implemented Co-Routines"
+description = "A lightweight Rust web framework with a blocking TCP server"
 repository = "https://github.com/its-kyam/blank"
 license = "MIT OR Apache-2.0"
 authors = ["Kushaal Bandi <koolcoolkoolcoolkoolkool@gmail.com>"]
 version = "0.2.1"
 edition = "2024"
+
+[workspace]
+members = [
+    ".",
+    "blank-macros",
+    "blank-orm",
+    "blank-redis",
+    "blank-tls",
+]
+resolver = "3"
+
+[features]
+default = []
+tls = []
+orm = []
+sqlite = ["orm"]
+redis = []
+macros = []
+serde = []
 
 [dependencies]
 

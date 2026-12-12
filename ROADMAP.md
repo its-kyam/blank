@@ -16,7 +16,7 @@ only after all their steps are green.
 - [x] Fix the malformed package author entry in `Cargo.toml`.
 - [x] Correct the README's coroutine claim to describe the blocking listener and
   bounded OS-thread worker pool.
-- [ ] Convert the repository into a Cargo workspace with `blank-web`,
+- [x] Convert the repository into a Cargo workspace with `blank-web`,
   `blank-macros`, `blank-orm`, `blank-redis`, and `blank-tls`; create empty,
   dependency-free crates and feature declarations in `blank-web`.
 
@@ -160,3 +160,6 @@ only after all their steps are green.
   capabilities alongside them.
 - Clippy's strict all-target lint flags the existing eight-argument HTTP test helper;
   keep its existing test call shape and scope the lint allowance to that helper.
+- The workspace and core feature flags are dependency-free scaffolding. Re-exporting
+  optional crates from `blank-web` requires Cargo dependencies, so that part is
+  deferred while the explicit no-dependencies constraint remains in force.

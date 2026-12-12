@@ -1,0 +1,6 @@
+[package]
+name = "blank-orm"
+version = "0.2.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "ORM crate for the Blank framework"
