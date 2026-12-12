@@ -4,19 +4,30 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
-use std::task::{Context, Wake, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::sync::{OneShotCanceled, OneShotReceiver, oneshot};
+use super::timer::TimerWheel;
 
 type TaskFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 struct ExecutorInner {
     queues: Vec<Mutex<VecDeque<Arc<Task>>>>,
     active: Mutex<HashMap<u64, Arc<Task>>>,
+    timers: Mutex<TimerService>,
     next_task: AtomicU64,
     next_worker: AtomicUsize,
+    next_timer: AtomicU64,
     shutdown: AtomicBool,
     sleep_lock: Mutex<()>,
     wake: Condvar,
+}
+
+struct TimerService {
+    wheel: TimerWheel,
+    wakers: HashMap<u64, Waker>,
 }
 
 struct Task {
@@ -31,6 +42,37 @@ pub(super) struct Executor {
     inner: Arc<ExecutorInner>,
     workers: Vec<JoinHandle<()>>,
 }
+
+pub(super) struct TaskJoinHandle<T> {
+    receiver: OneShotReceiver<T>,
+}
+
+pub(super) struct Sleep {
+    executor: Weak<ExecutorInner>,
+    token: u64,
+    deadline: Option<Instant>,
+    registered: bool,
+}
+
+pub(super) struct Timeout<F> {
+    future: Pin<Box<F>>,
+    sleep: Sleep,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TimerError {
+    DeadlineOutOfRange,
+    ExecutorStopped,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TimeoutError {
+    Elapsed,
+    Timer(TimerError),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct TaskJoinError;
 
 impl Executor {
     pub(super) fn new(worker_count: usize) -> io::Result<Self> {
@@ -64,7 +106,38 @@ impl Executor {
         Ok(Self { inner, workers })
     }
 
-    pub(super) fn spawn<F>(&self, future: F)
+    pub(super) fn spawn<F>(&self, future: F) -> TaskJoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let (sender, receiver) = oneshot();
+        self.spawn_task(async move {
+            let _ = sender.send(future.await);
+        });
+        TaskJoinHandle { receiver }
+    }
+
+    pub(super) fn sleep(&self, duration: Duration) -> Sleep {
+        Sleep {
+            executor: Arc::downgrade(&self.inner),
+            token: self.inner.next_timer.fetch_add(1, Ordering::Relaxed),
+            deadline: Instant::now().checked_add(duration),
+            registered: false,
+        }
+    }
+
+    pub(super) fn timeout<F>(&self, future: F, duration: Duration) -> Timeout<F>
+    where
+        F: Future,
+    {
+        Timeout {
+            future: Box::pin(future),
+            sleep: self.sleep(duration),
+        }
+    }
+
+    fn spawn_task<F>(&self, future: F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -87,6 +160,88 @@ impl Executor {
     }
 }
 
+impl<T> Future for TaskJoinHandle<T> {
+    type Output = Result<T, TaskJoinError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.receiver).poll(context) {
+            Poll::Ready(Ok(output)) => Poll::Ready(Ok(output)),
+            Poll::Ready(Err(OneShotCanceled)) => Poll::Ready(Err(TaskJoinError)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Future for Sleep {
+    type Output = Result<(), TimerError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let Some(deadline) = this.deadline else {
+            return Poll::Ready(Err(TimerError::DeadlineOutOfRange));
+        };
+        if Instant::now() >= deadline {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(executor) = this.executor.upgrade() else {
+            return Poll::Ready(Err(TimerError::ExecutorStopped));
+        };
+
+        let _sleep_guard = lock(&executor.sleep_lock);
+        if executor.shutdown.load(Ordering::Acquire) {
+            return Poll::Ready(Err(TimerError::ExecutorStopped));
+        }
+        let mut timers = lock(&executor.timers);
+        if !this.registered {
+            timers.wheel.schedule(this.token, deadline);
+            this.registered = true;
+        }
+        match timers.wakers.get_mut(&this.token) {
+            Some(waker) if !waker.will_wake(context.waker()) => {
+                *waker = context.waker().clone();
+            }
+            Some(_) => {}
+            None => {
+                timers.wakers.insert(this.token, context.waker().clone());
+            }
+        }
+        executor.wake.notify_one();
+        Poll::Pending
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        if !self.registered {
+            return;
+        }
+        let Some(executor) = self.executor.upgrade() else {
+            return;
+        };
+        let _sleep_guard = lock(&executor.sleep_lock);
+        let mut timers = lock(&executor.timers);
+        timers.wheel.cancel(self.token);
+        timers.wakers.remove(&self.token);
+    }
+}
+
+impl<F: Future> Future for Timeout<F> {
+    type Output = Result<F::Output, TimeoutError>;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if let Poll::Ready(output) = this.future.as_mut().poll(context) {
+            return Poll::Ready(Ok(output));
+        }
+        match Pin::new(&mut this.sleep).poll(context) {
+            Poll::Ready(Ok(())) => Poll::Ready(Err(TimeoutError::Elapsed)),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(TimeoutError::Timer(error))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 fn signal_shutdown(executor: &ExecutorInner) {
     let _sleep_guard = lock(&executor.sleep_lock);
     executor.shutdown.store(true, Ordering::Release);
@@ -99,8 +254,13 @@ fn new_inner(worker_count: usize) -> Arc<ExecutorInner> {
             .map(|_| Mutex::new(VecDeque::new()))
             .collect(),
         active: Mutex::new(HashMap::new()),
+        timers: Mutex::new(TimerService {
+            wheel: TimerWheel::new(Duration::from_millis(1), 256),
+            wakers: HashMap::new(),
+        }),
         next_task: AtomicU64::new(0),
         next_worker: AtomicUsize::new(0),
+        next_timer: AtomicU64::new(1),
         shutdown: AtomicBool::new(false),
         sleep_lock: Mutex::new(()),
         wake: Condvar::new(),
@@ -174,6 +334,7 @@ impl Wake for Task {
 
 fn worker_loop(executor: Arc<ExecutorInner>, worker: usize) {
     while !executor.shutdown.load(Ordering::Acquire) {
+        wake_expired_timers(&executor);
         if let Some(task) = take_task(&executor, worker) {
             task.queued.store(false, Ordering::Release);
             task.poll();
@@ -188,7 +349,32 @@ fn worker_loop(executor: Arc<ExecutorInner>, worker: usize) {
             drop(sleep_guard);
             continue;
         }
-        drop(wait(&executor.wake, sleep_guard));
+        match next_timer_wait(&executor) {
+            Some(timeout) => drop(wait_timeout(&executor.wake, sleep_guard, timeout)),
+            None => drop(wait(&executor.wake, sleep_guard)),
+        }
+    }
+}
+
+fn next_timer_wait(executor: &ExecutorInner) -> Option<Duration> {
+    lock(&executor.timers)
+        .wheel
+        .next_deadline()
+        .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+}
+
+fn wake_expired_timers(executor: &ExecutorInner) {
+    let wakers = {
+        let mut timers = lock(&executor.timers);
+        timers
+            .wheel
+            .advance(Instant::now())
+            .into_iter()
+            .filter_map(|token| timers.wakers.remove(&token))
+            .collect::<Vec<_>>()
+    };
+    for waker in wakers {
+        waker.wake();
     }
 }
 
@@ -221,16 +407,29 @@ fn wait<'a>(condvar: &Condvar, guard: MutexGuard<'a, ()>) -> MutexGuard<'a, ()> 
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+fn wait_timeout<'a>(
+    condvar: &Condvar,
+    guard: MutexGuard<'a, ()>,
+    timeout: Duration,
+) -> MutexGuard<'a, ()> {
+    condvar
+        .wait_timeout(guard, timeout)
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .0
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Executor, Task, new_inner, take_task};
+    use super::{
+        Executor, Task, TaskJoinError, TaskJoinHandle, TimeoutError, new_inner, take_task,
+    };
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll};
+    use std::task::{Context, Poll, Wake, Waker};
     use std::time::Duration;
 
     struct WakeDuringPoll {
@@ -257,10 +456,10 @@ mod tests {
         let executor = Executor::new(2).unwrap();
         let (completed, receiver) = mpsc::channel();
         let polls = Arc::new(AtomicUsize::new(0));
-        executor.spawn(WakeDuringPoll {
+        drop(executor.spawn(WakeDuringPoll {
             polls: Arc::clone(&polls),
             completed,
-        });
+        }));
 
         receiver.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(polls.load(Ordering::SeqCst), 2);
@@ -277,9 +476,9 @@ mod tests {
         let (completed, receiver) = mpsc::channel();
         for _ in 0..32 {
             let completed = completed.clone();
-            executor.spawn(async move {
+            drop(executor.spawn(async move {
                 completed.send(()).unwrap();
-            });
+            }));
         }
         drop(completed);
 
@@ -301,5 +500,73 @@ mod tests {
         super::lock(&executor.queues[0]).push_back(Arc::clone(&task));
 
         assert_eq!(take_task(&executor, 1).unwrap().id, 17);
+    }
+
+    #[test]
+    fn join_handle_receives_task_output() {
+        let executor = Executor::new(1).unwrap();
+        let join = executor.spawn(async { 42 });
+        assert_eq!(wait_join(join), Ok(42));
+    }
+
+    #[test]
+    fn sleep_wakes_a_task_after_its_deadline() {
+        let executor = Executor::new(1).unwrap();
+        let sleep = executor.sleep(Duration::from_millis(5));
+        let join = executor.spawn(sleep);
+        assert_eq!(wait_join(join), Ok(Ok(())));
+    }
+
+    #[test]
+    fn timeout_reports_elapsed_and_preserves_completed_output() {
+        let executor = Executor::new(1).unwrap();
+        let never = executor.timeout(std::future::pending::<()>(), Duration::from_millis(5));
+        assert_eq!(
+            wait_join(executor.spawn(never)),
+            Ok(Err(TimeoutError::Elapsed))
+        );
+
+        let completed = executor.timeout(async { 19 }, Duration::from_secs(1));
+        assert_eq!(wait_join(executor.spawn(completed)), Ok(Ok(19)));
+    }
+
+    fn wait_join<T>(join: TaskJoinHandle<T>) -> Result<T, TaskJoinError> {
+        let (wake_sender, wake_receiver) = mpsc::channel();
+        let waker = Waker::from(Arc::new(ChannelWake(wake_sender)));
+        let mut context = Context::from_waker(&waker);
+        let mut join = std::pin::pin!(join);
+
+        loop {
+            match join.as_mut().poll(&mut context) {
+                Poll::Ready(result) => return result,
+                Poll::Pending => {
+                    wake_receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn join_handle_reports_executor_shutdown() {
+        let executor = Executor::new(1).unwrap();
+        let join = executor.spawn(std::future::pending::<()>());
+        drop(executor);
+
+        let (wake_sender, _wake_receiver) = mpsc::channel();
+        let waker = Waker::from(Arc::new(ChannelWake(wake_sender)));
+        let mut context = Context::from_waker(&waker);
+        let mut join = std::pin::pin!(join);
+        assert!(matches!(
+            join.as_mut().poll(&mut context),
+            Poll::Ready(Err(TaskJoinError))
+        ));
+    }
+
+    struct ChannelWake(mpsc::Sender<()>);
+
+    impl Wake for ChannelWake {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
     }
 }

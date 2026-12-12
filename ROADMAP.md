@@ -38,8 +38,9 @@ only after all their steps are green.
 - [x] Add the reactor trait, Linux edge-triggered epoll backend, and timer wheel.
 - [x] Add a configurable multi-thread executor with local queues, work stealing,
   spawning, and waking.
-- [ ] Add runtime TCP/UDP sockets, timers, timeout, spawn, join handles, channels,
-  mutex, and semaphore.
+- [x] Add task join handles, timer-backed sleep and timeout futures, one-shot and
+  unbounded MPSC channels, an async mutex, and a semaphore.
+- [ ] Add nonblocking runtime TCP/UDP sockets using the reactor.
 - [ ] Add a bounded `spawn_blocking` pool.
 - [ ] Support asynchronous and synchronous handlers; run synchronous handlers on the
   executor and document blocking-work guidance.
@@ -184,3 +185,7 @@ only after all their steps are green.
 - The executor uses per-worker LIFO queues, FIFO stealing from other workers,
   thread-safe task wakers backed by `Arc`, and a configurable worker count. It remains
   internal until the runtime APIs and server mode are connected.
+- Runtime one-shot and unbounded MPSC channels, mutex, and semaphore use `std::sync`
+  state with explicit waker registration; this avoids dependencies while keeping
+  synchronous critical sections short. Sleep and timeout share the executor's timer
+  wheel; dropping a pending sleep removes its timer registration.
