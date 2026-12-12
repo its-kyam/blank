@@ -30,7 +30,7 @@ only after all their steps are green.
   parameter accessors, and clear panic behavior for conflicting registrations.
 - [x] Store capturing, thread-safe handlers while keeping the `BlankView` function
   pointer API source-compatible.
-- [ ] Add typed application state through `Blank::state(T)` and `rq.state::<T>()`.
+- [x] Add typed application state through `Blank::state(T)` and `rq.state::<T>()`.
 - [ ] Add global and route-group before/after middleware; run hooks for 404 and 405.
 
 ## Milestone 3: Coroutine runtime
@@ -172,3 +172,6 @@ only after all their steps are green.
 - Registered handlers are stored as `Arc<dyn Fn + Send + Sync>` so cloned router
   snapshots share captures. `BlankView` remains the function-pointer alias accepted by
   route builders; registration APIs are generic over thread-safe `'static` closures.
+- Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
+  request context; `BlankReq::state<T>()` returns `None` when absent or requested with
+  a different concrete type.

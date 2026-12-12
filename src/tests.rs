@@ -751,6 +751,30 @@ macro_rules! server_tests {
             handle.async_stop().unwrap();
         }
 
+        #[test]
+        fn server_typed_application_state_test() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .state(String::from("shared configuration"))
+                .get("/state", |request, response: &mut BlankRes| {
+                    let value = request.state::<String>().map_or("missing", String::as_str);
+                    let wrong_type_is_absent = request.state::<usize>().is_none();
+                    response.text(format!("{value};wrong-type={wrong_type_is_absent}"));
+                });
+
+            let handle = server.serve_async().unwrap();
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(String::from_utf8(response)
+                .unwrap()
+                .ends_with("shared configuration;wrong-type=true"));
+            handle.async_stop().unwrap();
+        }
+
         // Tests whether BlankReq's default value and every accessor work.
         #[test]
         fn blank_request_default_test() {
@@ -760,6 +784,7 @@ macro_rules! server_tests {
             assert_eq!(request.route(), "");
             assert_eq!(request.param("id"), None);
             assert!(request.params().is_empty());
+            assert!(request.state::<String>().is_none());
             assert_eq!(request.version(), "");
             assert!(request.headers().is_empty());
             assert_eq!(request.header("host"), None);

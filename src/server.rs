@@ -106,7 +106,9 @@ use crate::constants::{
 };
 use crate::router::{RouteMatch, Router};
 
+use std::any::Any;
 use std::collections::HashMap;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Deref;
@@ -114,6 +116,32 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+type SharedState = Arc<dyn Any + Send + Sync + 'static>;
+
+#[derive(Clone, Default)]
+struct RequestState(Option<SharedState>);
+
+impl fmt::Debug for RequestState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("RequestState")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for RequestState {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for RequestState {}
 
 /// A TCP port number used by a Blank server.
 ///
@@ -362,6 +390,9 @@ pub struct BlankReq {
     /// URL-encoded fields and multipart text fields are included; multipart file parts
     /// are skipped by the current implementation.
     forms: BlankForms,
+
+    /// Shared typed state configured on the application serving this request.
+    state: RequestState,
 }
 
 /// Provides read-only map access to a request's headers.
@@ -507,6 +538,22 @@ impl BlankReq {
     /// ```
     pub fn params(&self) -> &HashMap<String, String> {
         &self.params
+    }
+
+    /// Returns the application state as the requested type, when configured.
+    ///
+    /// The state is shared by reference across request handlers. The requested type
+    /// must be the same concrete type passed to [`Blank::state`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::BlankReq;
+    /// let request = BlankReq::default();
+    /// assert!(request.state::<String>().is_none());
+    /// ```
+    pub fn state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.state.0.as_deref()?.downcast_ref::<T>()
     }
 
     /// Returns the HTTP version token accepted by the request parser.
@@ -2345,6 +2392,9 @@ pub struct Blank {
 
     /// Registered exact, parameter, and catch-all routes.
     router: Router,
+
+    /// Application-wide state shared by all requests.
+    state: Option<SharedState>,
 }
 
 impl Blank {
@@ -2375,7 +2425,26 @@ impl Blank {
             tcp_port: DEFAULT_PORT,
             host: LOCALHOST.to_string(),
             router: Router::default(),
+            state: None,
         }
+    }
+
+    /// Sets the application-wide typed state shared with request handlers.
+    ///
+    /// The value must be `Send + Sync + 'static` because connections are handled on
+    /// worker threads. A later call replaces the previous state. Handlers retrieve it
+    /// with [`BlankReq::state`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::Blank;
+    /// let mut app = Blank::new();
+    /// app.state(String::from("service configuration"));
+    /// ```
+    pub fn state<T: Any + Send + Sync + 'static>(&mut self, state: T) -> &mut Self {
+        self.state = Some(Arc::new(state));
+        self
     }
 
     /// Sets the host or IP-address string used when the listener binds.
@@ -2843,6 +2912,7 @@ impl Blank {
         run_server(
             server,
             Arc::new(self.router.clone()),
+            self.state.clone(),
             Arc::new(AtomicBool::new(false)),
         )
     }
@@ -2916,10 +2986,11 @@ impl Blank {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let routes = Arc::new(self.router.clone());
+        let state = self.state.clone();
 
         let handle = thread::Builder::new()
             .name(SERVER_THREAD_NAME.to_string())
-            .spawn(move || run_server(server, routes, thread_stop))
+            .spawn(move || run_server(server, routes, state, thread_stop))
             .map_err(|_| ERROR_SPAWN_SERVER_THREAD)?;
 
         Ok(BlankServer {
@@ -3171,6 +3242,7 @@ fn loopback_address(address: SocketAddr) -> SocketAddr {
 fn run_server(
     server: TcpListener,
     routes: Arc<Router>,
+    state: Option<SharedState>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), BlankError> {
     // Keep worker handles so completed workers can be reaped and shutdown is clean.
@@ -3204,9 +3276,10 @@ fn run_server(
         }
 
         let routes = Arc::clone(&routes);
+        let state = state.clone();
         let worker = thread::Builder::new()
             .name(CLIENT_THREAD_NAME.to_string())
-            .spawn(move || handle_connection(client, routes));
+            .spawn(move || handle_connection(client, routes, state));
 
         match worker {
             Ok(worker) => workers.push(worker),
@@ -3746,6 +3819,7 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
             body,
             query,
             forms,
+            state: RequestState::default(),
         },
     })
 }
@@ -4041,7 +4115,7 @@ fn disposition_parameter_exists(disposition: &str, key: &str) -> bool {
 /// - A parsed request matching `/health` invokes the `/health` view with request and response references.
 /// - A syntactically valid request for an unregistered path receives a 404 response.
 /// - A malformed or oversized request is answered before any view is invoked.
-fn handle_connection(mut client: TcpStream, routes: Arc<Router>) {
+fn handle_connection(mut client: TcpStream, routes: Arc<Router>, state: Option<SharedState>) {
     // Let the operating system optimize small request/response exchanges.
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)));
@@ -4072,6 +4146,8 @@ fn handle_connection(mut client: TcpStream, routes: Arc<Router>) {
     // Parse the request into Blank's request representation.
     let response = match parse_http_request(&request) {
         Ok(mut request) => {
+            request.request.state = RequestState(state);
+
             // Create an output object for the selected view.
             let mut out = BlankRes::new();
 
@@ -4165,6 +4241,7 @@ impl From<Port> for Blank {
             tcp_port: port,
             host: LOCALHOST.to_string(),
             router: Router::default(),
+            state: None,
         }
     }
 }
