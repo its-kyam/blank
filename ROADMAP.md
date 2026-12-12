@@ -41,7 +41,7 @@ only after all their steps are green.
 - [x] Add task join handles, timer-backed sleep and timeout futures, one-shot and
   unbounded MPSC channels, an async mutex, and a semaphore.
 - [x] Add nonblocking runtime TCP/UDP sockets using the reactor.
-- [ ] Add a bounded `spawn_blocking` pool.
+- [x] Add a bounded `spawn_blocking` pool.
 - [ ] Support asynchronous and synchronous handlers; run synchronous handlers on the
   executor and document blocking-work guidance.
 - [ ] Add `Blank::serve_rt()` without changing `serve()`.
@@ -193,3 +193,6 @@ only after all their steps are green.
   reference-counted eventfd wake handle so queued registrations are processed without
   polling delays or dangling descriptors. TCP connect uses a nonblocking Linux socket;
   listener and UDP sockets use the standard library in nonblocking mode.
+- `spawn_blocking` uses a fixed worker pool and a bounded 256-job queue. Submission
+  returns `QueueFull` instead of blocking an executor worker; panics are surfaced from
+  the join handle while the worker remains available for later jobs.

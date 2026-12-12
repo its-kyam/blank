@@ -1,4 +1,6 @@
 #[allow(dead_code)]
+mod blocking;
+#[allow(dead_code)]
 mod executor;
 #[cfg(target_os = "linux")]
 #[allow(dead_code)]

@@ -8,6 +8,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::blocking::{BlockingJoinHandle, BlockingPool, SpawnBlockingError};
 use super::sync::{OneShotCanceled, OneShotReceiver, oneshot};
 use super::timer::TimerWheel;
 #[cfg(target_os = "linux")]
@@ -48,6 +49,7 @@ struct Task {
 pub(super) struct Executor {
     inner: Arc<ExecutorInner>,
     workers: Vec<JoinHandle<()>>,
+    blocking_pool: BlockingPool,
     #[cfg(target_os = "linux")]
     io_driver: Option<IoDriver>,
 }
@@ -92,6 +94,7 @@ impl Executor {
             ));
         }
 
+        let blocking_pool = BlockingPool::new(worker_count, 256)?;
         #[cfg(target_os = "linux")]
         let io_driver = Some(IoDriver::new()?);
         let mut inner = new_inner(worker_count);
@@ -123,6 +126,7 @@ impl Executor {
         Ok(Self {
             inner,
             workers,
+            blocking_pool,
             #[cfg(target_os = "linux")]
             io_driver,
         })
@@ -157,6 +161,17 @@ impl Executor {
             future: Box::pin(future),
             sleep: self.sleep(duration),
         }
+    }
+
+    pub(super) fn spawn_blocking<F, T>(
+        &self,
+        function: F,
+    ) -> Result<BlockingJoinHandle<T>, SpawnBlockingError>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        self.blocking_pool.try_spawn(function)
     }
 
     #[cfg(target_os = "linux")]
@@ -563,6 +578,21 @@ mod tests {
         let executor = Executor::new(1).unwrap();
         let join = executor.spawn(async { 42 });
         assert_eq!(wait_join(join), Ok(42));
+    }
+
+    #[test]
+    fn blocking_jobs_run_on_the_dedicated_pool() {
+        let executor = Executor::new(1).unwrap();
+        let blocking = executor
+            .spawn_blocking(|| {
+                std::thread::current()
+                    .name()
+                    .expect("blocking worker has a name")
+                    .to_owned()
+            })
+            .unwrap();
+        let result = wait_join(executor.spawn(blocking)).unwrap().unwrap();
+        assert_eq!(result, "blank-blocking-0");
     }
 
     #[test]
