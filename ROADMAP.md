@@ -40,7 +40,7 @@ only after all their steps are green.
   spawning, and waking.
 - [x] Add task join handles, timer-backed sleep and timeout futures, one-shot and
   unbounded MPSC channels, an async mutex, and a semaphore.
-- [ ] Add nonblocking runtime TCP/UDP sockets using the reactor.
+- [x] Add nonblocking runtime TCP/UDP sockets using the reactor.
 - [ ] Add a bounded `spawn_blocking` pool.
 - [ ] Support asynchronous and synchronous handlers; run synchronous handlers on the
   executor and document blocking-work guidance.
@@ -189,3 +189,7 @@ only after all their steps are green.
   state with explicit waker registration; this avoids dependencies while keeping
   synchronous critical sections short. Sleep and timeout share the executor's timer
   wheel; dropping a pending sleep removes its timer registration.
+- Linux socket readiness is driven by a dedicated epoll thread, interrupted through a
+  reference-counted eventfd wake handle so queued registrations are processed without
+  polling delays or dangling descriptors. TCP connect uses a nonblocking Linux socket;
+  listener and UDP sockets use the standard library in nonblocking mode.

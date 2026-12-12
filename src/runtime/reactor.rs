@@ -42,7 +42,7 @@ pub(crate) trait Reactor {
 mod epoll;
 
 #[cfg(target_os = "linux")]
-pub(crate) use epoll::EpollReactor;
+pub(crate) use epoll::{EpollReactor, EpollWaker};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn new_reactor() -> io::Result<Box<dyn Reactor>> {

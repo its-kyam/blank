@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 
 use super::sync::{OneShotCanceled, OneShotReceiver, oneshot};
 use super::timer::TimerWheel;
+#[cfg(target_os = "linux")]
+use super::{
+    io::{IoControl, IoDriver},
+    net::{TcpConnect, TcpListener, UdpSocket},
+};
 
 type TaskFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -23,6 +28,8 @@ struct ExecutorInner {
     shutdown: AtomicBool,
     sleep_lock: Mutex<()>,
     wake: Condvar,
+    #[cfg(target_os = "linux")]
+    io: Option<Arc<IoControl>>,
 }
 
 struct TimerService {
@@ -41,6 +48,8 @@ struct Task {
 pub(super) struct Executor {
     inner: Arc<ExecutorInner>,
     workers: Vec<JoinHandle<()>>,
+    #[cfg(target_os = "linux")]
+    io_driver: Option<IoDriver>,
 }
 
 pub(super) struct TaskJoinHandle<T> {
@@ -83,7 +92,15 @@ impl Executor {
             ));
         }
 
-        let inner = new_inner(worker_count);
+        #[cfg(target_os = "linux")]
+        let io_driver = Some(IoDriver::new()?);
+        let mut inner = new_inner(worker_count);
+        #[cfg(target_os = "linux")]
+        {
+            Arc::get_mut(&mut inner)
+                .expect("executor state is not yet shared")
+                .io = io_driver.as_ref().map(IoDriver::control);
+        }
         let mut workers = Vec::with_capacity(worker_count);
 
         for index in 0..worker_count {
@@ -103,7 +120,12 @@ impl Executor {
             }
         }
 
-        Ok(Self { inner, workers })
+        Ok(Self {
+            inner,
+            workers,
+            #[cfg(target_os = "linux")]
+            io_driver,
+        })
     }
 
     pub(super) fn spawn<F>(&self, future: F) -> TaskJoinHandle<F::Output>
@@ -135,6 +157,38 @@ impl Executor {
             future: Box::pin(future),
             sleep: self.sleep(duration),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn tcp_listener(
+        &self,
+        address: impl std::net::ToSocketAddrs,
+    ) -> io::Result<TcpListener> {
+        let io = self.io_control()?;
+        TcpListener::bind(io, address)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn tcp_connect(&self, address: std::net::SocketAddr) -> io::Result<TcpConnect> {
+        Ok(TcpConnect::new(self.io_control()?, address))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn udp_socket(
+        &self,
+        address: impl std::net::ToSocketAddrs,
+    ) -> io::Result<UdpSocket> {
+        let io = self.io_control()?;
+        UdpSocket::bind(io, address)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn io_control(&self) -> io::Result<Arc<IoControl>> {
+        self.inner
+            .io
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "reactor is unavailable"))
     }
 
     fn spawn_task<F>(&self, future: F)
@@ -264,6 +318,8 @@ fn new_inner(worker_count: usize) -> Arc<ExecutorInner> {
         shutdown: AtomicBool::new(false),
         sleep_lock: Mutex::new(()),
         wake: Condvar::new(),
+        #[cfg(target_os = "linux")]
+        io: None,
     })
 }
 
