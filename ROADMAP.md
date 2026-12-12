@@ -53,7 +53,7 @@ only after all their steps are green.
 
 ## Milestone 4: HTTP performance and correctness
 
-- [ ] Add HTTP/1.1 keep-alive, idle timeout, per-connection request cap, and pipelining.
+- [x] Add HTTP/1.1 keep-alive, idle timeout, per-connection request cap, and pipelining.
 - [ ] Parse requests using borrowed data over a reusable per-connection buffer while
   preserving public getter signatures.
 - [ ] Support chunked request bodies and streaming responses.
@@ -222,3 +222,7 @@ only after all their steps are green.
 - The README distinguishes the blocking server and its background-thread wrapper from
   the Linux-only runtime-backed `serve_rt`; it does not imply runtime socket support on
   macOS/BSD or Windows before those drivers are integrated.
+- Both the blocking server and Linux runtime server default to HTTP/1.1 persistence,
+  a 15-second idle timeout, and a 100-request connection cap. HTTP/1.0 persistence
+  requires `Connection: keep-alive`; any `close` token wins. Both readers retain
+  pipelined bytes and responses are emitted in request order.

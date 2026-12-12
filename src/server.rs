@@ -130,6 +130,9 @@ use std::time::{Duration, Instant};
 
 type SharedState = Arc<dyn Any + Send + Sync + 'static>;
 
+const HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS: u64 = 15_000;
+const HTTP_MAX_REQUESTS_PER_CONNECTION: usize = 100;
+
 #[cfg(target_os = "linux")]
 struct ActiveConnection(Arc<AtomicUsize>);
 
@@ -2323,10 +2326,12 @@ fn is_valid_cookie_value(value: &str) -> bool {
 // This private macro centralizes response framing so normal view responses, parser
 // errors, and overload responses use the same wire format. Its five arguments are the
 // status value, a byte slice for the body, the content-type value, a map of additional
-// response headers, and whether to append the body. It calculates Content-Length from the body byte count
+// response headers, and whether to append the body. The optional sixth argument
+// overrides the default close directive. It calculates Content-Length from the body byte count
 // (not from a character count), emits the configured HTTP version and standard
-// Connection: close header, appends every stored additional-header value, writes the
-// blank line that ends the header section, and appends the body bytes when requested.
+// Connection header, appends every stored additional-header value except Connection
+// (which is managed by the server), writes the blank line that ends the header section,
+// and appends the body bytes when requested.
 //
 // The body argument is treated as bytes from the start. This is important for binary
 // responses: converting the body to text would corrupt arbitrary byte sequences.
@@ -2344,6 +2349,23 @@ macro_rules! http_return {
         $content_type:expr,
         $headers:expr,
         $include_body:expr
+    ) => {
+        http_return!(
+            $res_code,
+            $content,
+            $content_type,
+            $headers,
+            $include_body,
+            HTTP_CONNECTION_CLOSE
+        )
+    };
+    (
+        $res_code:expr,
+        $content:expr,
+        $content_type:expr,
+        $headers:expr,
+        $include_body:expr,
+        $connection:expr
     ) => {{
         // Keep the body as bytes so binary responses remain intact.
         let content: &[u8] = $content;
@@ -2359,12 +2381,15 @@ macro_rules! http_return {
             HTTP_RESPONSE_CONTENT_TYPE,
             $content_type,
             HTTP_RESPONSE_CONNECTION,
-            HTTP_CONNECTION_CLOSE,
+            $connection,
         )
         .into_bytes();
 
         // Add every stored header value.
         for (name, values) in ($headers).iter() {
+            if name.eq_ignore_ascii_case(HTTP_RESPONSE_CONNECTION) {
+                continue;
+            }
             for value in values {
                 response.extend_from_slice(format!("{}: {}\r\n", name, value).as_bytes());
             }
@@ -4062,117 +4087,111 @@ impl RequestReadError {
     }
 }
 
-/// Reads exactly one complete HTTP request from a blocking TCP stream.
+/// Test adapter that reads one request using the persistent-buffer reader.
 ///
-/// The reader first accumulates bytes until it finds the header terminator. It then
-/// extracts request-body metadata, rejects non-empty `Transfer-Encoding`, verifies the
-/// body limit, and computes the total byte count from the header boundary plus
-/// `Content-Length`. It continues reading only until that count is reached and
-/// truncates any additional bytes so one connection produces at most one request.
-///
-/// One absolute deadline covers the entire read operation. Each socket read receives
-/// only the remaining time; the timeout is not restarted for every byte. The maximum
-/// header and body sizes are enforced before the complete buffer is returned. A clean
-/// end-of-stream before any bytes produces `Ok(None)`, which represents a client that
-/// closed without sending a request. End-of-stream after partial data is a malformed
-/// request. Timed-out reads, oversized input, unsupported transfer encoding, malformed
-/// metadata, and other I/O failures are returned as distinct `RequestReadError`
-/// variants.
-///
-/// This reader relies on `Content-Length` for body framing. It does not decode chunked
-/// transfer bodies. It also does not preserve pipelined requests because every response
-/// advertises `Connection: close` and the connection is closed after the first response.
-///
-/// Internal examples:
-/// - Headers ending in `\r\n\r\n` with no content length form a zero-length body request.
-/// - A request declaring `Content-Length: 5` is returned only after five body bytes have arrived.
-/// - A partial request followed by EOF is an error; an immediate EOF is `Ok(None)`.
+/// The server uses [`read_http_request_buffered`] directly so it can retain bytes for
+/// pipelined requests. This adapter exists for parser tests that expect an owned
+/// one-request buffer and intentionally discards any following request bytes.
+#[cfg(test)]
 fn read_http_request(client: &mut TcpStream) -> Result<Option<Vec<u8>>, RequestReadError> {
-    let mut request = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    let mut pending = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    let request_length = read_http_request_buffered(
+        client,
+        &mut pending,
+        Duration::from_millis(HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS),
+    )?;
+    Ok(request_length.map(|length| pending[..length].to_vec()))
+}
+
+/// Reads one complete Content-Length-framed request while preserving following bytes.
+///
+/// The reader accumulates through the header terminator, enforces header/body limits,
+/// and then reads only the current request's remaining length. Bytes received before
+/// its body length is known may include a subsequent pipelined request; these stay in
+/// `pending` and the returned length identifies only the first request. An absolute
+/// request deadline applies after the first byte; while the buffer is empty, the
+/// supplied idle timeout is used and expiration closes the connection without an
+/// error response. Transfer encodings are still rejected.
+fn read_http_request_buffered(
+    client: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    idle_timeout: Duration,
+) -> Result<Option<usize>, RequestReadError> {
     let mut buffer = HTTP_BUFFER;
-    let mut headers_complete = false;
-    let mut expected_length: Option<usize> = None;
-    let started = Instant::now();
-    let timeout = Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS);
+    let mut request_started = (!pending.is_empty()).then(Instant::now);
+    let mut expected_length = None;
 
     loop {
-        // Once the header is known, read no more than the remaining request bytes.
-        let read_limit = match expected_length {
-            Some(length) => length.saturating_sub(request.len()).min(buffer.len()),
-            None => buffer.len(),
-        };
-
-        if read_limit == 0 {
-            return Ok(Some(request));
-        }
-
-        // Use one deadline for the whole request, not a fresh timeout per byte.
-        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
-            return Err(RequestReadError::TimedOut);
-        };
-
-        if remaining.is_zero() {
-            return Err(RequestReadError::TimedOut);
-        }
-
-        client
-            .set_read_timeout(Some(remaining))
-            .map_err(|_| RequestReadError::Io)?;
-
-        let bytes_read = match client.read(&mut buffer[..read_limit]) {
-            Ok(0) => {
-                if request.is_empty() {
-                    return Ok(None);
-                }
-
-                return Err(RequestReadError::BadRequest);
-            }
-            Ok(bytes_read) => bytes_read,
-            Err(error)
-                if error.kind() == io::ErrorKind::TimedOut
-                    || error.kind() == io::ErrorKind::WouldBlock =>
-            {
-                return Err(RequestReadError::TimedOut);
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(RequestReadError::Io),
-        };
-
-        request.extend_from_slice(&buffer[..bytes_read]);
-
-        // Locate and validate the header block once it has arrived.
-        if !headers_complete {
-            if let Some(end) = find_bytes(&request, HTTP_HEADER_END) {
-                if end > MAX_HTTP_HEADER_SIZE {
+        if expected_length.is_none() {
+            if let Some(header_end) = find_bytes(pending, HTTP_HEADER_END) {
+                if header_end > MAX_HTTP_HEADER_SIZE {
                     return Err(RequestReadError::HeaderTooLarge);
                 }
 
-                let header = &request[..end];
-                let (content_length, has_transfer_encoding) = request_body_metadata(header)?;
-
+                let (content_length, has_transfer_encoding) =
+                    request_body_metadata(&pending[..header_end])?;
                 if has_transfer_encoding {
                     return Err(RequestReadError::NotImplemented);
                 }
-
                 if content_length > MAX_HTTP_BODY_SIZE {
                     return Err(RequestReadError::BodyTooLarge);
                 }
-
-                let total_length = end + HTTP_HEADER_END.len() + content_length;
-                headers_complete = true;
-                expected_length = Some(total_length);
-            } else if request.len() > MAX_HTTP_HEADER_SIZE {
+                expected_length = Some(
+                    header_end
+                        .checked_add(HTTP_HEADER_END.len())
+                        .and_then(|length| length.checked_add(content_length))
+                        .ok_or(RequestReadError::BadRequest)?,
+                );
+            } else if pending.len() > MAX_HTTP_HEADER_SIZE {
                 return Err(RequestReadError::HeaderTooLarge);
             }
         }
 
-        // Return exactly one request. Extra pipelined bytes are ignored because
-        // Blank sends Connection: close for every response.
-        if let Some(total_length) = expected_length
-            && request.len() >= total_length
+        if let Some(length) = expected_length
+            && pending.len() >= length
         {
-            request.truncate(total_length);
-            return Ok(Some(request));
+            return Ok(Some(length));
+        }
+
+        let remaining = match request_started {
+            Some(started) => Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)
+                .checked_sub(started.elapsed())
+                .ok_or(RequestReadError::TimedOut)?,
+            None => idle_timeout,
+        };
+        if remaining.is_zero() {
+            return if request_started.is_none() {
+                Ok(None)
+            } else {
+                Err(RequestReadError::TimedOut)
+            };
+        }
+        client
+            .set_read_timeout(Some(remaining))
+            .map_err(|_| RequestReadError::Io)?;
+
+        let read_limit = expected_length
+            .map(|length| length.saturating_sub(pending.len()).min(buffer.len()))
+            .unwrap_or(buffer.len());
+        match client.read(&mut buffer[..read_limit]) {
+            Ok(0) if pending.is_empty() => return Ok(None),
+            Ok(0) => return Err(RequestReadError::BadRequest),
+            Ok(bytes_read) => {
+                request_started.get_or_insert_with(Instant::now);
+                pending.extend_from_slice(&buffer[..bytes_read]);
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::TimedOut
+                    || error.kind() == io::ErrorKind::WouldBlock =>
+            {
+                return if request_started.is_none() {
+                    Ok(None)
+                } else {
+                    Err(RequestReadError::TimedOut)
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(RequestReadError::Io),
         }
     }
 }
@@ -4295,6 +4314,34 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 struct ParsedRequest {
     /// Fully parsed request data, ready for immutable access by a view function.
     request: BlankReq,
+}
+
+fn request_is_persistent(request: &BlankReq) -> bool {
+    let directives = request
+        .headers
+        .get("connection")
+        .into_iter()
+        .flatten()
+        .flat_map(|value| value.split(','))
+        .map(str::trim);
+    let (mut close, mut keep_alive) = (false, false);
+
+    for directive in directives {
+        if directive.eq_ignore_ascii_case(HTTP_CONNECTION_CLOSE) {
+            close = true;
+        } else if directive.eq_ignore_ascii_case("keep-alive") {
+            keep_alive = true;
+        }
+    }
+
+    if close {
+        return false;
+    }
+    match request.version.as_str() {
+        "HTTP/1.1" => true,
+        "HTTP/1.0" => keep_alive,
+        _ => false,
+    }
 }
 
 /// Validates and parses a complete HTTP request buffer into Blank's request model.
@@ -4733,23 +4780,18 @@ fn disposition_parameter_exists(disposition: &str, key: &str) -> bool {
 /// Processes one accepted TCP connection from request read through response shutdown.
 ///
 /// Each connection runs on a worker thread created by `run_server`. The function first
-/// enables TCP_NODELAY and installs read/write timeouts, ignoring configuration errors
-/// for those socket options. It then reads one complete request. A client that closes
-/// without sending bytes ends the worker quietly; a read failure is mapped to a short
-/// HTTP error response, written with the bounded writer, and followed by socket
-/// shutdown.
+/// enables TCP_NODELAY and installs the write timeout, then reads requests until
+/// persistence is disabled, the idle timeout expires, a request fails, or the
+/// per-connection cap is reached. A client that closes without sending bytes ends the
+/// worker quietly; a read failure is mapped to a short HTTP error response.
 ///
 /// A successfully read buffer is parsed into `BlankReq`. On parse failure, the function
 /// chooses the standard short body for the corresponding status and serializes the
 /// error response. On parse success, it creates a default `BlankRes`, looks up the
 /// request path in the immutable route snapshot, and invokes the matching function
-/// pointer. If no route exists, it configures a 404 response. When the view returns,
-/// the response builder is serialized through `http_return!` and written to the client.
-/// The connection is shut down after the response whether the Write succeeds or fails.
-///
-/// Only one request is handled on this connection. This matches the serializer's
-/// `Connection: close` behavior and the request reader's handling of a single
-/// Content-Length-framed request.
+/// pointer. If no route exists, it configures a 404 response. The response advertises
+/// the matching connection policy; each request is dispatched before the next request
+/// is parsed, so pipelined requests retain response order.
 ///
 /// Internal examples:
 /// - A parsed request matching `/health` invokes the `/health` view with request and response references.
@@ -4766,121 +4808,137 @@ fn handle_connection(
     let _ = client.set_read_timeout(Some(Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)));
     let _ = client.set_write_timeout(Some(Duration::from_millis(HTTP_WRITE_TIMEOUT_MS)));
 
-    // Read the HTTP request without polling or holding the listener thread.
-    let request = match read_http_request(&mut client) {
-        Ok(Some(request)) => request,
-        Ok(None) => return,
-        Err(error) => {
-            let (status, body) = error.response();
-            let response = http_return!(
-                status,
-                body.as_bytes(),
-                CONTENT_TYPE_TEXT,
-                &HashMap::<String, Vec<String>>::new(),
-                true
-            );
-
-            let _ = write_all_timeout(&mut client, &response);
-            let _ = client.shutdown(Shutdown::Both);
-            return;
-        }
-    };
-
-    let is_head_request = request.starts_with(b"HEAD ");
-
-    // Parse the request into Blank's request representation.
-    let response = match parse_http_request(&request) {
-        Ok(mut request) => {
-            request.request.state = RequestState(state);
-
-            // Create an output object for the selected view.
-            let mut out = BlankRes::new();
-
-            let groups = middleware.groups_for_path(&request.request.route);
-            let mut short_circuit = false;
-
-            for hook in &middleware.before {
-                if hook(&request.request, &mut out) {
-                    short_circuit = true;
-                    break;
-                }
+    let mut pending = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    for request_index in 0..HTTP_MAX_REQUESTS_PER_CONNECTION {
+        let request_length = match read_http_request_buffered(
+            &mut client,
+            &mut pending,
+            Duration::from_millis(HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS),
+        ) {
+            Ok(Some(length)) => length,
+            Ok(None) => break,
+            Err(error) => {
+                let (status, body) = error.response();
+                let response = http_return!(
+                    status,
+                    body.as_bytes(),
+                    CONTENT_TYPE_TEXT,
+                    &HashMap::<String, Vec<String>>::new(),
+                    true
+                );
+                let _ = write_all_timeout(&mut client, &response);
+                break;
             }
-            if !short_circuit {
-                'groups: for group in &groups {
-                    for hook in &group.before {
-                        if hook(&request.request, &mut out) {
-                            short_circuit = true;
-                            break 'groups;
+        };
+        let is_head_request = pending[..request_length].starts_with(b"HEAD ");
+
+        let (response, keep_alive) = match parse_http_request(&pending[..request_length]) {
+            Ok(mut request) => {
+                request.request.state = RequestState(state.clone());
+                let keep_alive = request_is_persistent(&request.request)
+                    && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
+
+                let mut out = BlankRes::new();
+                let groups = middleware.groups_for_path(&request.request.route);
+                let mut short_circuit = false;
+
+                for hook in &middleware.before {
+                    if hook(&request.request, &mut out) {
+                        short_circuit = true;
+                        break;
+                    }
+                }
+                if !short_circuit {
+                    'groups: for group in &groups {
+                        for hook in &group.before {
+                            if hook(&request.request, &mut out) {
+                                short_circuit = true;
+                                break 'groups;
+                            }
                         }
                     }
                 }
-            }
 
-            if !short_circuit {
-                match routes.resolve(&request.request.route, request.request.method()) {
-                    Ok(RouteMatch::View { view, params }) => {
-                        request.request.params = params;
-                        view(&request.request, &mut out);
-                    }
-                    Ok(RouteMatch::AsyncView { params, .. }) => {
-                        request.request.params = params;
-                        out.status(HTTP_NOT_IMPLEMENTED).text(BODY_NOT_IMPLEMENTED);
-                    }
-                    Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
-                        request.request.params = params;
-                        out.method_not_allowed()
-                            .set_header("Allow", allowed.join(", "));
-                    }
-                    Ok(RouteMatch::NotFound) => {
-                        out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
-                    }
-                    Err(()) => {
-                        out.bad_request();
+                if !short_circuit {
+                    match routes.resolve(&request.request.route, request.request.method()) {
+                        Ok(RouteMatch::View { view, params }) => {
+                            request.request.params = params;
+                            view(&request.request, &mut out);
+                        }
+                        Ok(RouteMatch::AsyncView { params, .. }) => {
+                            request.request.params = params;
+                            out.status(HTTP_NOT_IMPLEMENTED).text(BODY_NOT_IMPLEMENTED);
+                        }
+                        Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                            request.request.params = params;
+                            out.method_not_allowed()
+                                .set_header("Allow", allowed.join(", "));
+                        }
+                        Ok(RouteMatch::NotFound) => {
+                            out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                        }
+                        Err(()) => {
+                            out.bad_request();
+                        }
                     }
                 }
-            }
 
-            for group in groups.iter().rev() {
-                for hook in &group.after {
+                for group in groups.iter().rev() {
+                    for hook in &group.after {
+                        hook(&request.request, &mut out);
+                    }
+                }
+                for hook in &middleware.after {
                     hook(&request.request, &mut out);
                 }
+
+                let connection = if keep_alive {
+                    "keep-alive"
+                } else {
+                    HTTP_CONNECTION_CLOSE
+                };
+                (
+                    http_return!(
+                        out.status,
+                        out.body.content(),
+                        out.response_content_type(),
+                        &out.headers,
+                        !is_head_request,
+                        connection
+                    ),
+                    keep_alive,
+                )
             }
-            for hook in &middleware.after {
-                hook(&request.request, &mut out);
+            Err(status) => {
+                let body = match status {
+                    HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                    HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                    HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                    HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                    HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                    _ => BODY_REQUEST_ERROR,
+                };
+
+                (
+                    http_return!(
+                        status,
+                        body.as_bytes(),
+                        CONTENT_TYPE_TEXT,
+                        &HashMap::<String, Vec<String>>::new(),
+                        !is_head_request
+                    ),
+                    false,
+                )
             }
+        };
 
-            // Convert the response builder into a valid HTTP response.
-            http_return!(
-                out.status,
-                out.body.content(),
-                out.response_content_type(),
-                &out.headers,
-                !is_head_request
-            )
+        // A failed client write ends this connection worker.
+        if write_all_timeout(&mut client, &response).is_err() || !keep_alive {
+            break;
         }
-        Err(status) => {
-            // Keep error bodies short and readable for now.
-            let body = match status {
-                HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
-                HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
-                HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
-                HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
-                HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
-                _ => BODY_REQUEST_ERROR,
-            };
+        pending.drain(..request_length);
+    }
 
-            http_return!(
-                status,
-                body.as_bytes(),
-                CONTENT_TYPE_TEXT,
-                &HashMap::<String, Vec<String>>::new(),
-                !is_head_request
-            )
-        }
-    };
-
-    // Send the response. A failed client write simply ends this worker.
-    let _ = write_all_timeout(&mut client, &response);
     let _ = client.shutdown(Shutdown::Both);
 }
 
@@ -4893,183 +4951,221 @@ async fn handle_connection_rt(
     timers: TimerHandle,
     _active: ActiveConnection,
 ) {
-    let request = match read_http_request_rt(&mut client, &timers).await {
-        Ok(Some(request)) => request,
-        Ok(None) => return,
-        Err(error) => {
-            let (status, body) = error.response();
-            let response = http_return!(
-                status,
-                body.as_bytes(),
-                CONTENT_TYPE_TEXT,
-                &HashMap::<String, Vec<String>>::new(),
-                true
-            );
-            let write = client.write_all(&response);
-            let _ = timers
-                .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
-                .await;
-            return;
-        }
-    };
-
-    let is_head_request = request.starts_with(b"HEAD ");
-    let response = match parse_http_request(&request) {
-        Ok(mut request) => {
-            request.request.state = RequestState(state);
-            let mut out = BlankRes::new();
-            let groups = middleware.groups_for_path(&request.request.route);
-            let mut short_circuit = false;
-
-            for hook in &middleware.before {
-                if hook(&request.request, &mut out) {
-                    short_circuit = true;
-                    break;
-                }
+    let mut pending = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    for request_index in 0..HTTP_MAX_REQUESTS_PER_CONNECTION {
+        let request_length = match read_http_request_rt(
+            &mut client,
+            &timers,
+            &mut pending,
+            Duration::from_millis(HTTP_KEEP_ALIVE_IDLE_TIMEOUT_MS),
+        )
+        .await
+        {
+            Ok(Some(length)) => length,
+            Ok(None) => return,
+            Err(error) => {
+                let (status, body) = error.response();
+                let response = http_return!(
+                    status,
+                    body.as_bytes(),
+                    CONTENT_TYPE_TEXT,
+                    &HashMap::<String, Vec<String>>::new(),
+                    true
+                );
+                let write = client.write_all(&response);
+                let _ = timers
+                    .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                    .await;
+                return;
             }
-            if !short_circuit {
-                'groups: for group in &groups {
-                    for hook in &group.before {
-                        if hook(&request.request, &mut out) {
-                            short_circuit = true;
-                            break 'groups;
+        };
+        let is_head_request = pending[..request_length].starts_with(b"HEAD ");
+
+        let (response, keep_alive) = match parse_http_request(&pending[..request_length]) {
+            Ok(mut request) => {
+                request.request.state = RequestState(state.clone());
+                let keep_alive = request_is_persistent(&request.request)
+                    && request_index + 1 < HTTP_MAX_REQUESTS_PER_CONNECTION;
+                let mut out = BlankRes::new();
+                let groups = middleware.groups_for_path(&request.request.route);
+                let mut short_circuit = false;
+
+                for hook in &middleware.before {
+                    if hook(&request.request, &mut out) {
+                        short_circuit = true;
+                        break;
+                    }
+                }
+                if !short_circuit {
+                    'groups: for group in &groups {
+                        for hook in &group.before {
+                            if hook(&request.request, &mut out) {
+                                short_circuit = true;
+                                break 'groups;
+                            }
                         }
                     }
                 }
-            }
 
-            if !short_circuit {
-                match routes.resolve(&request.request.route, request.request.method()) {
-                    Ok(RouteMatch::View { view, params }) => {
-                        request.request.params = params;
-                        view(&request.request, &mut out);
-                    }
-                    Ok(RouteMatch::AsyncView { view, params }) => {
-                        request.request.params = params;
-                        out = view(request.request.clone(), out).await;
-                    }
-                    Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
-                        request.request.params = params;
-                        out.method_not_allowed()
-                            .set_header("Allow", allowed.join(", "));
-                    }
-                    Ok(RouteMatch::NotFound) => {
-                        out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
-                    }
-                    Err(()) => {
-                        out.bad_request();
+                if !short_circuit {
+                    match routes.resolve(&request.request.route, request.request.method()) {
+                        Ok(RouteMatch::View { view, params }) => {
+                            request.request.params = params;
+                            view(&request.request, &mut out);
+                        }
+                        Ok(RouteMatch::AsyncView { view, params }) => {
+                            request.request.params = params;
+                            out = view(request.request.clone(), out).await;
+                        }
+                        Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                            request.request.params = params;
+                            out.method_not_allowed()
+                                .set_header("Allow", allowed.join(", "));
+                        }
+                        Ok(RouteMatch::NotFound) => {
+                            out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                        }
+                        Err(()) => {
+                            out.bad_request();
+                        }
                     }
                 }
-            }
 
-            for group in groups.iter().rev() {
-                for hook in &group.after {
+                for group in groups.iter().rev() {
+                    for hook in &group.after {
+                        hook(&request.request, &mut out);
+                    }
+                }
+                for hook in &middleware.after {
                     hook(&request.request, &mut out);
                 }
-            }
-            for hook in &middleware.after {
-                hook(&request.request, &mut out);
-            }
 
-            http_return!(
-                out.status,
-                out.body.content(),
-                out.response_content_type(),
-                &out.headers,
-                !is_head_request
-            )
-        }
-        Err(status) => {
-            let body = match status {
-                HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
-                HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
-                HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
-                HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
-                HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
-                _ => BODY_REQUEST_ERROR,
-            };
-            http_return!(
-                status,
-                body.as_bytes(),
-                CONTENT_TYPE_TEXT,
-                &HashMap::<String, Vec<String>>::new(),
-                !is_head_request
-            )
-        }
-    };
+                let connection = if keep_alive {
+                    "keep-alive"
+                } else {
+                    HTTP_CONNECTION_CLOSE
+                };
+                (
+                    http_return!(
+                        out.status,
+                        out.body.content(),
+                        out.response_content_type(),
+                        &out.headers,
+                        !is_head_request,
+                        connection
+                    ),
+                    keep_alive,
+                )
+            }
+            Err(status) => {
+                let body = match status {
+                    HTTP_BAD_REQUEST => BODY_BAD_REQUEST,
+                    HTTP_VERSION_NOT_SUPPORTED => BODY_HTTP_VERSION_NOT_SUPPORTED,
+                    HTTP_NOT_IMPLEMENTED => BODY_NOT_IMPLEMENTED,
+                    HTTP_METHOD_NOT_ALLOWED => BODY_METHOD_NOT_ALLOWED,
+                    HTTP_PAYLOAD_TOO_LARGE => BODY_CONTENT_TOO_LARGE,
+                    _ => BODY_REQUEST_ERROR,
+                };
+                (
+                    http_return!(
+                        status,
+                        body.as_bytes(),
+                        CONTENT_TYPE_TEXT,
+                        &HashMap::<String, Vec<String>>::new(),
+                        !is_head_request
+                    ),
+                    false,
+                )
+            }
+        };
 
-    let write = client.write_all(&response);
-    let _ = timers
-        .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
-        .await;
+        let write = client.write_all(&response);
+        if !matches!(
+            timers
+                .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
+                .await,
+            Ok(Ok(()))
+        ) || !keep_alive
+        {
+            return;
+        }
+        pending.drain(..request_length);
+    }
 }
 
 #[cfg(target_os = "linux")]
 async fn read_http_request_rt(
     client: &mut RuntimeTcpStream,
     timers: &TimerHandle,
-) -> Result<Option<Vec<u8>>, RequestReadError> {
-    let mut request = Vec::with_capacity(HTTP_BUFFER.len() * 2);
+    pending: &mut Vec<u8>,
+    idle_timeout: Duration,
+) -> Result<Option<usize>, RequestReadError> {
     let mut buffer = HTTP_BUFFER;
-    let mut headers_complete = false;
-    let mut expected_length: Option<usize> = None;
-    let started = Instant::now();
-    let timeout = Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS);
+    let mut request_started = (!pending.is_empty()).then(Instant::now);
+    let mut expected_length = None;
 
     loop {
-        let read_limit = match expected_length {
-            Some(length) => length.saturating_sub(request.len()).min(buffer.len()),
-            None => buffer.len(),
-        };
-        if read_limit == 0 {
-            return Ok(Some(request));
-        }
-
-        let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
-            return Err(RequestReadError::TimedOut);
-        };
-        if remaining.is_zero() {
-            return Err(RequestReadError::TimedOut);
-        }
-
-        let read = client.read(&mut buffer[..read_limit]);
-        let bytes_read = match timers.timeout(read, remaining).await {
-            Ok(Ok(0)) if request.is_empty() => return Ok(None),
-            Ok(Ok(0)) => return Err(RequestReadError::BadRequest),
-            Ok(Ok(bytes_read)) => bytes_read,
-            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Ok(Err(_)) => return Err(RequestReadError::Io),
-            Err(TimeoutError::Elapsed) => return Err(RequestReadError::TimedOut),
-            Err(TimeoutError::Timer(_)) => return Err(RequestReadError::Io),
-        };
-
-        request.extend_from_slice(&buffer[..bytes_read]);
-        if !headers_complete {
-            if let Some(end) = find_bytes(&request, HTTP_HEADER_END) {
-                if end > MAX_HTTP_HEADER_SIZE {
+        if expected_length.is_none() {
+            if let Some(header_end) = find_bytes(pending, HTTP_HEADER_END) {
+                if header_end > MAX_HTTP_HEADER_SIZE {
                     return Err(RequestReadError::HeaderTooLarge);
                 }
                 let (content_length, has_transfer_encoding) =
-                    request_body_metadata(&request[..end])?;
+                    request_body_metadata(&pending[..header_end])?;
                 if has_transfer_encoding {
                     return Err(RequestReadError::NotImplemented);
                 }
                 if content_length > MAX_HTTP_BODY_SIZE {
                     return Err(RequestReadError::BodyTooLarge);
                 }
-                expected_length = Some(end + HTTP_HEADER_END.len() + content_length);
-                headers_complete = true;
-            } else if request.len() > MAX_HTTP_HEADER_SIZE {
+                expected_length = Some(
+                    header_end
+                        .checked_add(HTTP_HEADER_END.len())
+                        .and_then(|length| length.checked_add(content_length))
+                        .ok_or(RequestReadError::BadRequest)?,
+                );
+            } else if pending.len() > MAX_HTTP_HEADER_SIZE {
                 return Err(RequestReadError::HeaderTooLarge);
             }
         }
-
-        if let Some(total_length) = expected_length
-            && request.len() >= total_length
+        if let Some(length) = expected_length
+            && pending.len() >= length
         {
-            request.truncate(total_length);
-            return Ok(Some(request));
+            return Ok(Some(length));
         }
+
+        let remaining = match request_started {
+            Some(started) => Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)
+                .checked_sub(started.elapsed())
+                .ok_or(RequestReadError::TimedOut)?,
+            None => idle_timeout,
+        };
+        if remaining.is_zero() {
+            return if request_started.is_none() {
+                Ok(None)
+            } else {
+                Err(RequestReadError::TimedOut)
+            };
+        }
+
+        let read_limit = expected_length
+            .map(|length| length.saturating_sub(pending.len()).min(buffer.len()))
+            .unwrap_or(buffer.len());
+        let read = client.read(&mut buffer[..read_limit]);
+        match timers.timeout(read, remaining).await {
+            Ok(Ok(0)) if pending.is_empty() => return Ok(None),
+            Ok(Ok(0)) => return Err(RequestReadError::BadRequest),
+            Ok(Ok(bytes_read)) => {
+                request_started.get_or_insert_with(Instant::now);
+                pending.extend_from_slice(&buffer[..bytes_read]);
+                continue;
+            }
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(Err(_)) => return Err(RequestReadError::Io),
+            Err(TimeoutError::Elapsed) if request_started.is_none() => return Ok(None),
+            Err(TimeoutError::Elapsed) => return Err(RequestReadError::TimedOut),
+            Err(TimeoutError::Timer(_)) => return Err(RequestReadError::Io),
+        };
     }
 }
 
@@ -5156,6 +5252,50 @@ mod runtime_server_tests {
             assert!(response.contains(expected));
             assert_eq!(wait_join(task), Ok(()));
         }
+    }
+
+    #[test]
+    fn runtime_server_handles_pipelined_requests_in_order() {
+        fn first_view(_: &BlankReq, response: &mut BlankRes) {
+            response.text("first");
+        }
+        fn second_view(_: &BlankReq, response: &mut BlankRes) {
+            response.text("second");
+        }
+
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_func("/first", first_view)
+            .route_func("/second", second_view);
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+        let mut client = TcpStream::connect(address).unwrap();
+        write!(
+            client,
+            "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n\
+             GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert_eq!(response.matches("HTTP/1.1 200 OK").count(), 2);
+        assert!(response.contains("Connection: keep-alive\r\n"));
+        assert!(response.contains("Connection: close\r\n"));
+        assert!(response.find("first").unwrap() < response.find("second").unwrap());
+        assert_eq!(wait_join(task), Ok(()));
     }
 
     #[test]

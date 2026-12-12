@@ -43,6 +43,10 @@ The blocking server uses a `TcpListener` and a bounded pool of operating-system 
 threads (up to 1,024 active connections). It handles one request per connection and
 closes the connection after the response. `serve_async()` runs that same blocking
 server on a background OS thread; despite its name, it is not the async runtime.
+The blocking server and Linux `serve_rt()` support HTTP/1.1 keep-alive and ordered
+pipelined requests, close connections on request, and cap each connection at 100
+requests with a 15-second idle timeout. HTTP/1.0 connections close by default and
+persist only when requested.
 
 The runtime uses Rust's stackless `async`/`await` futures with Blank's own configurable,
 multi-threaded executor, work stealing, timers, and blocking-work pool. On Linux,

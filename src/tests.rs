@@ -139,7 +139,7 @@ macro_rules! server_tests {
         $(,)?
     ) => {
         // imports
-        use std::io::{Read, Write};
+        use std::io::{BufRead, BufReader, Read, Write};
         use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
         use std::thread;
         use std::time::{Duration, Instant};
@@ -149,7 +149,8 @@ macro_rules! server_tests {
             find_bytes, hex_value, insert_form_value, is_valid_cookie_name,
             is_valid_cookie_value, is_valid_header_name, is_valid_header_value,
             loopback_address, normalize_route, parse_http_request, parse_multipart_form,
-            parse_urlencoded, read_http_request, reap_workers, request_body_metadata, url_decode,
+            parse_urlencoded, read_http_request, read_http_request_buffered, reap_workers,
+            request_body_metadata, url_decode,
             write_service_unavailable,
             Blank, BlankBody, BlankForms, BlankHTML, BlankJSON, BlankReq,
             BlankRes, BlankServer, BlankText, BlankView, RequestReadError,
@@ -165,9 +166,33 @@ macro_rules! server_tests {
             HTTP_NOT_IMPLEMENTED, HTTP_OK, HTTP_PAYLOAD_TOO_LARGE, HTTP_REQUEST_TIMEOUT,
             HTTP_SERVICE_UNAVAILABLE, HTTP_TOO_MANY_REQUESTS, HTTP_UNAUTHORIZED,
             HTTP_VERSION_NOT_SUPPORTED, LOCALHOST, MAX_FORM_FIELDS, MAX_FORM_FIELD_SIZE,
-            MAX_HTTP_BODY_SIZE, MAX_HTTP_HEADER_SIZE, REAL_HTTP_METHODS,
+            MAX_HTTP_BODY_SIZE, MAX_HTTP_HEADER_SIZE, HTTP_MAX_REQUESTS_PER_CONNECTION, REAL_HTTP_METHODS,
             SUPPORTED_HTTP_METHODS, SUPPORTED_HTTP_VERSIONS
         };
+
+        fn request_with_close(request: &[u8]) -> Vec<u8> {
+            let Some(header_end) = find_bytes(request, b"\r\n\r\n") else {
+                return request.to_vec();
+            };
+            let has_connection_header = request[..header_end]
+                .split(|byte| *byte == b'\n')
+                .skip(1)
+                .any(|line| {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    line.iter()
+                        .position(|byte| *byte == b':')
+                        .is_some_and(|colon| line[..colon].eq_ignore_ascii_case(b"connection"))
+                });
+            if has_connection_header {
+                return request.to_vec();
+            }
+
+            let mut closed_request = Vec::with_capacity(request.len() + 24);
+            closed_request.extend_from_slice(&request[..header_end]);
+            closed_request.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
+            closed_request.extend_from_slice(&request[header_end + 4..]);
+            closed_request
+        }
 
         // A simple route used by HTTP tests.
         fn test_view(_rq: &BlankReq, out: &mut BlankRes) {
@@ -404,7 +429,7 @@ macro_rules! server_tests {
                 .unwrap();
 
             // Request an endpoint and read the response.
-            client.write_all(request).unwrap();
+            client.write_all(&request_with_close(request)).unwrap();
 
             if close_write {
                 let _ = client.shutdown(Shutdown::Write);
@@ -504,12 +529,38 @@ macro_rules! server_tests {
             client
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            client.write_all(request).unwrap();
+            client.write_all(&request_with_close(request)).unwrap();
 
             let mut response = Vec::new();
             client.read_to_end(&mut response).unwrap();
             let _ = client.shutdown(Shutdown::Both);
             response
+        }
+
+        fn read_http_response(reader: &mut BufReader<TcpStream>) -> String {
+            let mut response = Vec::new();
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                response.extend_from_slice(&line);
+                if line == b"\r\n" {
+                    break;
+                }
+            }
+
+            let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            let content_length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                .unwrap();
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            response.extend_from_slice(&body);
+            String::from_utf8(response).unwrap()
         }
 
         /// Starts a temporary server, sends one request, and returns raw response bytes.
@@ -1700,7 +1751,9 @@ macro_rules! server_tests {
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             client
-                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .write_all(
+                    b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
                 .unwrap();
 
             let mut response = String::new();
@@ -1747,7 +1800,9 @@ macro_rules! server_tests {
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
                     client
-                        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                        .write_all(
+                            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
                         .unwrap();
 
                     let mut response = String::new();
@@ -1761,6 +1816,117 @@ macro_rules! server_tests {
                 client.join().unwrap();
             }
 
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_keep_alive_handles_pipelined_requests_in_order() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .route_func("/first", test_view)
+                .route_func("/second", replacement_view);
+            let handle = server.serve_async().unwrap();
+
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n\
+                      GET /second HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+
+            let first = read_http_response(&mut client);
+            assert!(first.contains("Connection: keep-alive\r\n"));
+            assert!(first.ends_with("Blank test response"));
+            let second = read_http_response(&mut client);
+            assert!(second.contains("Connection: close\r\n"));
+            assert!(second.ends_with("Replacement response"));
+
+            let mut trailing = Vec::new();
+            client.read_to_end(&mut trailing).unwrap();
+            assert!(trailing.is_empty());
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_http_10_keep_alive_requires_explicit_opt_in() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).route_func("/", test_view);
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+
+            let mut client = BufReader::new(TcpStream::connect(address).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let response = read_http_response(&mut client);
+            assert!(response.contains("Connection: close\r\n"));
+            let mut trailing = Vec::new();
+            client.read_to_end(&mut trailing).unwrap();
+
+            let mut client = BufReader::new(TcpStream::connect(address).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .unwrap();
+            assert!(read_http_response(&mut client).contains("Connection: keep-alive\r\n"));
+            client
+                .get_ref()
+                .write_all(
+                    b"GET / HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            assert!(read_http_response(&mut client).contains("Connection: close\r\n"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_closes_after_the_per_connection_request_limit() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).route_func("/", test_view);
+            let handle = server.serve_async().unwrap();
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let requests = (0..HTTP_MAX_REQUESTS_PER_CONNECTION)
+                .map(|_| "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .collect::<String>();
+            client.get_ref().write_all(requests.as_bytes()).unwrap();
+
+            for index in 0..HTTP_MAX_REQUESTS_PER_CONNECTION {
+                let response = read_http_response(&mut client);
+                let expected_connection = if index + 1 == HTTP_MAX_REQUESTS_PER_CONNECTION {
+                    "Connection: close\r\n"
+                } else {
+                    "Connection: keep-alive\r\n"
+                };
+                assert!(response.contains(expected_connection));
+            }
+
+            let mut trailing = Vec::new();
+            client.read_to_end(&mut trailing).unwrap();
+            assert!(trailing.is_empty());
             handle.async_stop().unwrap();
         }
 
@@ -2128,6 +2294,23 @@ macro_rules! server_tests {
                 read_http_request(&mut reader),
                 Err(RequestReadError::BodyTooLarge)
             ));
+        }
+
+        #[test]
+        fn request_reader_idle_timeout_closes_without_an_error() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut reader, _) = listener.accept().unwrap();
+            let started = Instant::now();
+            let result = read_http_request_buffered(
+                &mut reader,
+                &mut Vec::new(),
+                Duration::from_millis(20),
+            );
+
+            assert!(matches!(result, Ok(None)));
+            assert!(started.elapsed() >= Duration::from_millis(20));
+            drop(writer);
         }
 
         // Tests URL decoding, hexadecimal parsing, and URL-encoded field handling.
