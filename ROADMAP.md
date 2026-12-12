@@ -36,7 +36,7 @@ only after all their steps are green.
 ## Milestone 3: Coroutine runtime
 
 - [x] Add the reactor trait, Linux edge-triggered epoll backend, and timer wheel.
-- [ ] Add a configurable multi-thread executor with local queues, work stealing,
+- [x] Add a configurable multi-thread executor with local queues, work stealing,
   spawning, and waking.
 - [ ] Add runtime TCP/UDP sockets, timers, timeout, spawn, join handles, channels,
   mutex, and semaphore.
@@ -181,3 +181,6 @@ only after all their steps are green.
 - The runtime reactor is currently internal: Linux uses edge-triggered epoll and a
   1 ms/256-slot timer wheel; other platforms compile with an unsupported-backend
   factory until their backends land in the later platform step.
+- The executor uses per-worker LIFO queues, FIFO stealing from other workers,
+  thread-safe task wakers backed by `Arc`, and a configurable worker count. It remains
+  internal until the runtime APIs and server mode are connected.
