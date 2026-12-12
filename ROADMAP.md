@@ -31,7 +31,7 @@ only after all their steps are green.
 - [x] Store capturing, thread-safe handlers while keeping the `BlankView` function
   pointer API source-compatible.
 - [x] Add typed application state through `Blank::state(T)` and `rq.state::<T>()`.
-- [ ] Add global and route-group before/after middleware; run hooks for 404 and 405.
+- [x] Add global and route-group before/after middleware; run hooks for 404 and 405.
 
 ## Milestone 3: Coroutine runtime
 
@@ -175,3 +175,6 @@ only after all their steps are green.
 - Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
   request context; `BlankReq::state<T>()` returns `None` when absent or requested with
   a different concrete type.
+- Middleware before hooks run global-to-group and short-circuit when returning `true`;
+  after hooks run group-to-global. Route-group scopes use segment-boundary prefix
+  matching, and hooks apply to matching 404/405 requests as well as registered routes.

@@ -775,6 +775,99 @@ macro_rules! server_tests {
             handle.async_stop().unwrap();
         }
 
+        #[test]
+        fn server_middleware_short_circuit_test() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .before(|request, response| {
+                    if request.route() == "/blocked" {
+                        response.forbidden();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .after(|_, response| {
+                    response.set_header("X-After-Hook", "ran");
+                })
+                .get("/blocked", test_view);
+
+            let handle = server.serve_async().unwrap();
+            let response = String::from_utf8(send_raw_request(
+                handle.local_addr(),
+                b"GET /blocked HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ))
+            .unwrap();
+            assert!(response.starts_with("HTTP/1.1 403 Forbidden"));
+            assert!(response.contains("x-after-hook: ran\r\n"));
+            assert!(!response.ends_with("Blank test response"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
+        fn server_route_group_middleware_404_405_tests() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .before(|_, response| {
+                    response.set_header("X-Global-Before", "ran");
+                    false
+                })
+                .after(|_, response| {
+                    response.set_header("X-Global-After", "ran");
+                })
+                .group("/api", |group| {
+                    group
+                        .before(|_, response| {
+                            response.set_header("X-Group-Before", "ran");
+                            false
+                        })
+                        .after(|_, response| {
+                            response.set_header("X-Group-After", "ran");
+                        })
+                        .get("/users", test_view);
+                });
+
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+            for (method, path, status) in [
+                ("GET", "/api/users", "200 OK"),
+                ("POST", "/api/users", "405 Method Not Allowed"),
+                ("GET", "/api/missing", "404 Not Found"),
+            ] {
+                let request = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                );
+                let response =
+                    String::from_utf8(send_raw_request(address, request.as_bytes())).unwrap();
+                assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+                for header in [
+                    "x-global-before: ran\r\n",
+                    "x-group-before: ran\r\n",
+                    "x-group-after: ran\r\n",
+                    "x-global-after: ran\r\n",
+                ] {
+                    assert!(response.contains(header), "missing {header} in:\n{response}");
+                }
+            }
+
+            let outside = String::from_utf8(send_raw_request(
+                address,
+                b"GET /apix/missing HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            ))
+            .unwrap();
+            assert!(outside.starts_with("HTTP/1.1 404 Not Found"));
+            assert!(outside.contains("x-global-before: ran\r\n"));
+            assert!(outside.contains("x-global-after: ran\r\n"));
+            assert!(!outside.contains("x-group-before: ran\r\n"));
+            assert!(!outside.contains("x-group-after: ran\r\n"));
+
+            handle.async_stop().unwrap();
+        }
+
         // Tests whether BlankReq's default value and every accessor work.
         #[test]
         fn blank_request_default_test() {

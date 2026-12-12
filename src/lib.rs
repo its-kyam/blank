@@ -178,7 +178,9 @@ pub mod server;
 mod tests;
 
 // make module contents publicly available
-pub use server::{Blank, BlankHeaders, BlankReq, BlankRes, BlankServer, BlankView, Host, Port};
+pub use server::{
+    Blank, BlankGroup, BlankHeaders, BlankReq, BlankRes, BlankServer, BlankView, Host, Port,
+};
 
 use constants::HELLO_MESSAGE;
 

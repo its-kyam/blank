@@ -118,9 +118,25 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 type SharedState = Arc<dyn Any + Send + Sync + 'static>;
+type BeforeHook = Arc<dyn Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static>;
+type AfterHook = Arc<dyn Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static>;
 
 #[derive(Clone, Default)]
 struct RequestState(Option<SharedState>);
+
+#[derive(Clone, Default)]
+struct MiddlewareConfig {
+    before: Vec<BeforeHook>,
+    after: Vec<AfterHook>,
+    groups: Vec<GroupMiddleware>,
+}
+
+#[derive(Clone)]
+struct GroupMiddleware {
+    prefix: String,
+    before: Vec<BeforeHook>,
+    after: Vec<AfterHook>,
+}
 
 impl fmt::Debug for RequestState {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -142,6 +158,18 @@ impl PartialEq for RequestState {
 }
 
 impl Eq for RequestState {}
+
+impl MiddlewareConfig {
+    fn groups_for_path(&self, path: &str) -> Vec<&GroupMiddleware> {
+        let mut groups = self
+            .groups
+            .iter()
+            .filter(|group| route_group_matches(&group.prefix, path))
+            .collect::<Vec<_>>();
+        groups.sort_by_key(|group| route_segment_count(&group.prefix));
+        groups
+    }
+}
 
 /// A TCP port number used by a Blank server.
 ///
@@ -2395,6 +2423,32 @@ pub struct Blank {
 
     /// Application-wide state shared by all requests.
     state: Option<SharedState>,
+
+    /// Global and route-group hooks copied into each running server snapshot.
+    middleware: MiddlewareConfig,
+}
+
+/// A route-registration scope created by [`Blank::group`].
+///
+/// The group's prefix is applied to every registered route. Its before hooks execute
+/// after global before hooks, and its after hooks execute before global after hooks.
+///
+/// # Examples
+///
+/// ```
+/// use blank_web::{Blank, BlankReq, BlankRes};
+/// fn users(_: &BlankReq, out: &mut BlankRes) { out.text("users"); }
+/// let mut app = Blank::new();
+/// app.group("/api", |group| {
+///     group.get("/users", users);
+/// });
+/// assert!(app.has_route("/api/users"));
+/// ```
+pub struct BlankGroup<'a> {
+    app: &'a mut Blank,
+    prefix: String,
+    before: Vec<BeforeHook>,
+    after: Vec<AfterHook>,
 }
 
 impl Blank {
@@ -2426,6 +2480,7 @@ impl Blank {
             host: LOCALHOST.to_string(),
             router: Router::default(),
             state: None,
+            middleware: MiddlewareConfig::default(),
         }
     }
 
@@ -2445,6 +2500,95 @@ impl Blank {
     pub fn state<T: Any + Send + Sync + 'static>(&mut self, state: T) -> &mut Self {
         self.state = Some(Arc::new(state));
         self
+    }
+
+    /// Registers a global before hook.
+    ///
+    /// Hooks run in registration order for every valid request, including requests that
+    /// become 404 or 405 responses. Return `true` to short-circuit route dispatch;
+    /// return `false` to continue. After hooks still run after a short-circuit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.before(|_: &BlankReq, response: &mut BlankRes| {
+    ///     response.set_header("X-Checked", "true");
+    ///     false
+    /// });
+    /// ```
+    pub fn before<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static,
+    {
+        self.middleware.before.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers a global after hook.
+    ///
+    /// Global after hooks run after route-group after hooks and execute for normal,
+    /// short-circuited, 404, and 405 responses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.after(|_: &BlankReq, response: &mut BlankRes| {
+    ///     response.set_header("X-Processed", "true");
+    /// });
+    /// ```
+    pub fn after<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.middleware.after.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers routes and hooks under a shared path prefix.
+    ///
+    /// The group's before hooks run after global before hooks; its after hooks run
+    /// before global after hooks. Prefix matching is segment-based, so `/api` also
+    /// scopes `/api/missing` but not `/apix`. Parameter segments are supported in the
+    /// prefix. Group hooks run for 404 and 405 responses within the prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn users(_: &BlankReq, out: &mut BlankRes) { out.text("users"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.get("/users", users);
+    /// });
+    /// assert!(app.has_route("/api/users"));
+    /// ```
+    pub fn group<F>(&mut self, prefix: &str, configure: F) -> &mut Self
+    where
+        F: FnOnce(&mut BlankGroup<'_>),
+    {
+        let mut group = BlankGroup {
+            app: self,
+            prefix: normalize_group_prefix(prefix),
+            before: Vec::new(),
+            after: Vec::new(),
+        };
+        configure(&mut group);
+        let BlankGroup {
+            app,
+            prefix,
+            before,
+            after,
+        } = group;
+        app.middleware.groups.push(GroupMiddleware {
+            prefix,
+            before,
+            after,
+        });
+        app
     }
 
     /// Sets the host or IP-address string used when the listener binds.
@@ -2913,6 +3057,7 @@ impl Blank {
             server,
             Arc::new(self.router.clone()),
             self.state.clone(),
+            Arc::new(self.middleware.clone()),
             Arc::new(AtomicBool::new(false)),
         )
     }
@@ -2987,10 +3132,11 @@ impl Blank {
         let thread_stop = Arc::clone(&stop);
         let routes = Arc::new(self.router.clone());
         let state = self.state.clone();
+        let middleware = Arc::new(self.middleware.clone());
 
         let handle = thread::Builder::new()
             .name(SERVER_THREAD_NAME.to_string())
-            .spawn(move || run_server(server, routes, state, thread_stop))
+            .spawn(move || run_server(server, routes, state, middleware, thread_stop))
             .map_err(|_| ERROR_SPAWN_SERVER_THREAD)?;
 
         Ok(BlankServer {
@@ -2998,6 +3144,211 @@ impl Blank {
             address,
             thread: Some(handle),
         })
+    }
+}
+
+impl BlankGroup<'_> {
+    /// Registers a before hook scoped to this route group.
+    ///
+    /// Return `true` to short-circuit route dispatch. Group hooks run after global
+    /// before hooks and also apply to 404 and 405 responses under the group's prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.before(|_: &BlankReq, _: &mut BlankRes| false);
+    /// });
+    /// ```
+    pub fn before<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) -> bool + Send + Sync + 'static,
+    {
+        self.before.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an after hook scoped to this route group.
+    ///
+    /// Group after hooks run in reverse group nesting order before global after hooks.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| {
+    ///     group.after(|_: &BlankReq, _: &mut BlankRes| {});
+    /// });
+    /// ```
+    pub fn after<F>(&mut self, hook: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.after.push(Arc::new(hook));
+        self
+    }
+
+    /// Registers an any-method fallback route under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("ok"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.route_func("/health", handler); });
+    /// assert!(app.has_route("/api/health"));
+    /// ```
+    pub fn route_func<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.route_func(&route, view);
+        self
+    }
+
+    /// Registers a GET handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("ok"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.get("/health", handler); });
+    /// assert!(app.has_route("/api/health"));
+    /// ```
+    pub fn get<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.get(&route, view);
+        self
+    }
+
+    /// Registers a POST handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.created(); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.post("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn post<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.post(&route, view);
+        self
+    }
+
+    /// Registers a PUT handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("updated"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.put("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn put<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.put(&route, view);
+        self
+    }
+
+    /// Registers a PATCH handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.text("patched"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.patch("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn patch<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.patch(&route, view);
+        self
+    }
+
+    /// Registers a DELETE handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.no_content(); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.delete("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn delete<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.delete(&route, view);
+        self
+    }
+
+    /// Registers a HEAD handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.header("X-Item", "yes"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.head("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn head<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.head(&route, view);
+        self
+    }
+
+    /// Registers an OPTIONS handler under the group prefix.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn handler(_: &BlankReq, out: &mut BlankRes) { out.header("Allow", "GET"); }
+    /// let mut app = Blank::new();
+    /// app.group("/api", |group| { group.options("/items", handler); });
+    /// assert!(app.has_route("/api/items"));
+    /// ```
+    pub fn options<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        let route = join_group_route(&self.prefix, route);
+        self.app.options(&route, view);
+        self
     }
 }
 
@@ -3243,6 +3594,7 @@ fn run_server(
     server: TcpListener,
     routes: Arc<Router>,
     state: Option<SharedState>,
+    middleware: Arc<MiddlewareConfig>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), BlankError> {
     // Keep worker handles so completed workers can be reaped and shutdown is clean.
@@ -3277,9 +3629,10 @@ fn run_server(
 
         let routes = Arc::clone(&routes);
         let state = state.clone();
+        let middleware = Arc::clone(&middleware);
         let worker = thread::Builder::new()
             .name(CLIENT_THREAD_NAME.to_string())
-            .spawn(move || handle_connection(client, routes, state));
+            .spawn(move || handle_connection(client, routes, state, middleware));
 
         match worker {
             Ok(worker) => workers.push(worker),
@@ -3362,6 +3715,54 @@ fn normalize_route(route: &str) -> String {
     } else {
         format!("/{}", route)
     }
+}
+
+fn normalize_group_prefix(prefix: &str) -> String {
+    let prefix = normalize_route(prefix);
+    if prefix.len() > 1 {
+        prefix.trim_end_matches('/').to_string()
+    } else {
+        prefix
+    }
+}
+
+fn join_group_route(prefix: &str, route: &str) -> String {
+    let route = normalize_route(route);
+    if prefix == "/" {
+        route
+    } else {
+        format!("{}{}", prefix.trim_end_matches('/'), route)
+    }
+}
+
+fn route_segment_count(path: &str) -> usize {
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .count()
+}
+
+fn route_group_matches(prefix: &str, path: &str) -> bool {
+    let prefix_segments = prefix.split('/').filter(|segment| !segment.is_empty());
+    let path_segments = path.split('/').filter(|segment| !segment.is_empty());
+    let path_segments = path_segments.collect::<Vec<_>>();
+
+    for (index, prefix_segment) in prefix_segments.enumerate() {
+        if prefix_segment.starts_with('*') {
+            return true;
+        }
+
+        let Some(path_segment) = path_segments.get(index) else {
+            return false;
+        };
+        if prefix_segment.starts_with(':') {
+            if path_segment.is_empty() {
+                return false;
+            }
+        } else if prefix_segment != *path_segment {
+            return false;
+        }
+    }
+    true
 }
 
 /// Categories of failures that can occur while reading a request from a TCP stream.
@@ -4115,7 +4516,12 @@ fn disposition_parameter_exists(disposition: &str, key: &str) -> bool {
 /// - A parsed request matching `/health` invokes the `/health` view with request and response references.
 /// - A syntactically valid request for an unregistered path receives a 404 response.
 /// - A malformed or oversized request is answered before any view is invoked.
-fn handle_connection(mut client: TcpStream, routes: Arc<Router>, state: Option<SharedState>) {
+fn handle_connection(
+    mut client: TcpStream,
+    routes: Arc<Router>,
+    state: Option<SharedState>,
+    middleware: Arc<MiddlewareConfig>,
+) {
     // Let the operating system optimize small request/response exchanges.
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)));
@@ -4151,22 +4557,53 @@ fn handle_connection(mut client: TcpStream, routes: Arc<Router>, state: Option<S
             // Create an output object for the selected view.
             let mut out = BlankRes::new();
 
-            match routes.resolve(&request.request.route, request.request.method()) {
-                Ok(RouteMatch::View { view, params }) => {
-                    request.request.params = params;
-                    view(&request.request, &mut out);
+            let groups = middleware.groups_for_path(&request.request.route);
+            let mut short_circuit = false;
+
+            for hook in &middleware.before {
+                if hook(&request.request, &mut out) {
+                    short_circuit = true;
+                    break;
                 }
-                Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
-                    request.request.params = params;
-                    out.method_not_allowed()
-                        .set_header("Allow", allowed.join(", "));
+            }
+            if !short_circuit {
+                'groups: for group in &groups {
+                    for hook in &group.before {
+                        if hook(&request.request, &mut out) {
+                            short_circuit = true;
+                            break 'groups;
+                        }
+                    }
                 }
-                Ok(RouteMatch::NotFound) => {
-                    out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+            }
+
+            if !short_circuit {
+                match routes.resolve(&request.request.route, request.request.method()) {
+                    Ok(RouteMatch::View { view, params }) => {
+                        request.request.params = params;
+                        view(&request.request, &mut out);
+                    }
+                    Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                        request.request.params = params;
+                        out.method_not_allowed()
+                            .set_header("Allow", allowed.join(", "));
+                    }
+                    Ok(RouteMatch::NotFound) => {
+                        out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                    }
+                    Err(()) => {
+                        out.bad_request();
+                    }
                 }
-                Err(()) => {
-                    out.bad_request();
+            }
+
+            for group in groups.iter().rev() {
+                for hook in &group.after {
+                    hook(&request.request, &mut out);
                 }
+            }
+            for hook in &middleware.after {
+                hook(&request.request, &mut out);
             }
 
             // Convert the response builder into a valid HTTP response.
@@ -4242,6 +4679,7 @@ impl From<Port> for Blank {
             host: LOCALHOST.to_string(),
             router: Router::default(),
             state: None,
+            middleware: MiddlewareConfig::default(),
         }
     }
 }
