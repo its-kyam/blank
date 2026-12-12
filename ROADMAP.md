@@ -49,7 +49,7 @@ only after all their steps are green.
 - [x] Add a Windows IOCP reactor backend behind the reactor trait.
 - [x] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
   in-flight requests; run Miri on feasible non-syscall code.
-- [ ] Update README to describe the implemented runtime accurately.
+- [x] Update README to describe the implemented runtime accurately.
 
 ## Milestone 4: HTTP performance and correctness
 
@@ -219,3 +219,6 @@ only after all their steps are green.
   wakeups, cancellation of pending work and in-flight async requests on executor
   shutdown, and timer behavior. Miri passes for the timer-wheel and synchronization
   primitive tests; syscall and network paths are not run under Miri.
+- The README distinguishes the blocking server and its background-thread wrapper from
+  the Linux-only runtime-backed `serve_rt`; it does not imply runtime socket support on
+  macOS/BSD or Windows before those drivers are integrated.
