@@ -22,8 +22,9 @@
 //! 5. The parsed request is matched against the route registry. A matching
 //!    [`BlankView`] receives an immutable request and a mutable response builder.
 //! 6. The response builder is serialized with a content length, content type,
-//!    connection-close header, any additional response headers, and the body bytes.
-//! 7. The worker writes the response and closes the TCP connection.
+//!    connection policy, any additional response headers, and the body bytes.
+//! 7. The worker writes the response and either continues with a pipelined request or
+//!    closes the TCP connection.
 //!
 //! ## Concurrency model
 //!
@@ -37,13 +38,13 @@
 //!
 //! ## Protocol and implementation boundaries
 //!
-//! The implementation reads a request body using `Content-Length`. A non-empty
-//! `Transfer-Encoding` header is rejected as not implemented, so chunked request bodies
-//! are not supported by this implementation. The response writer sends
-//! `Connection: close`, and the reader handles one request per connection rather than
-//! keeping a connection alive for multiple requests. The parser supports the HTTP
-//! versions and methods listed in the constants module; a known method that is not in
-//! the supported set is distinguished from an unknown method.
+//! The implementation reads request bodies using either `Content-Length` or
+//! `Transfer-Encoding: chunked`; chunked bodies are decoded and subject to the same
+//! maximum body size. Other transfer codings and requests combining both framing
+//! mechanisms are rejected. HTTP/1.1 connections support bounded keep-alive and ordered
+//! pipelining; HTTP/1.0 persistence requires explicit opt-in. The parser supports the
+//! HTTP versions and methods listed in the constants module; a known method that is
+//! not in the supported set is distinguished from an unknown method.
 //!
 //! ## Examples
 //!
@@ -517,7 +518,7 @@ impl RequestHeaders {
 ///
 /// - `method`, `route`, and `version` describe the request line;
 /// - `headers` stores normalized header names and all values for repeated headers;
-/// - `body` stores the request payload exactly as bytes;
+/// - `body` stores the decoded request payload as bytes;
 /// - `query` stores decoded URL query parameters;
 /// - `forms` stores supported URL-encoded and multipart text fields.
 ///
@@ -589,10 +590,11 @@ pub struct BlankReq {
     /// repeated values matter.
     headers: RequestHeaders,
 
-    /// The request body as received, limited by the configured maximum body size and
-    /// the parsed `Content-Length`. The parser stores a byte range into the shared
-    /// request buffer; HTTP payloads remain bytes because they are not necessarily
-    /// text. Use [`BlankReq::body_text`] only when UTF-8 is appropriate.
+    /// The request payload after transfer framing is removed, limited by the configured
+    /// maximum body size. Length-framed bodies are represented as a byte range into the
+    /// shared request buffer; chunked bodies are decoded into owned bytes. HTTP payloads
+    /// remain bytes because they are not necessarily text. Use [`BlankReq::body_text`]
+    /// only when UTF-8 is appropriate.
     body: RequestBytes,
 
     /// Reusable request bytes backing parsed line tokens, headers, and body.
@@ -4237,6 +4239,7 @@ fn route_group_matches(prefix: &str, path: &str) -> bool {
 /// Examples of the mapping are: malformed request data becomes 400, an oversized
 /// header becomes 431, an oversized body becomes 413, unsupported transfer encoding
 /// becomes 501, and a read deadline becomes 408.
+#[derive(Debug, PartialEq, Eq)]
 enum RequestReadError {
     /// The bytes or request framing are malformed, incomplete, or otherwise invalid.
     BadRequest,
@@ -4244,12 +4247,23 @@ enum RequestReadError {
     HeaderTooLarge,
     /// The declared request body length exceeded the configured maximum body size.
     BodyTooLarge,
-    /// The request uses a non-empty Transfer-Encoding value that this reader does not implement.
+    /// The request uses a transfer coding other than `chunked`.
     NotImplemented,
     /// The absolute deadline for receiving the complete request expired.
     TimedOut,
     /// A socket read or timeout-configuration operation failed for another I/O reason.
     Io,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestBodyFraming {
+    ContentLength(usize),
+    Chunked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestBodyMetadata {
+    framing: RequestBodyFraming,
 }
 
 /// Maps a low-level request-read failure to the HTTP status and short text body.
@@ -4299,15 +4313,15 @@ fn read_http_request(client: &mut TcpStream) -> Result<Option<Vec<u8>>, RequestR
     Ok(request_length.map(|length| pending[..length].to_vec()))
 }
 
-/// Reads one complete Content-Length-framed request while preserving following bytes.
+/// Reads one complete length- or chunked-framed request while preserving following bytes.
 ///
 /// The reader accumulates through the header terminator, enforces header/body limits,
-/// and then reads only the current request's remaining length. Bytes received before
-/// its body length is known may include a subsequent pipelined request; these stay in
-/// `pending` and the returned length identifies only the first request. An absolute
-/// request deadline applies after the first byte; while the buffer is empty, the
-/// supplied idle timeout is used and expiration closes the connection without an
-/// error response. Transfer encodings are still rejected.
+/// then reads either the declared length or through the chunked terminator. Bytes
+/// received before the request end is known may include a subsequent pipelined request;
+/// these stay in `pending` and the returned length identifies only the first request.
+/// An absolute request deadline applies after the first byte; while the buffer is empty,
+/// the supplied idle timeout is used and expiration closes the connection without an
+/// error response.
 fn read_http_request_buffered(
     client: &mut TcpStream,
     pending: &mut Vec<u8>,
@@ -4316,28 +4330,31 @@ fn read_http_request_buffered(
     let mut buffer = HTTP_BUFFER;
     let mut request_started = (!pending.is_empty()).then(Instant::now);
     let mut expected_length = None;
+    let mut chunked_body_start = None;
+    let mut framing_known = false;
 
     loop {
-        if expected_length.is_none() {
+        if !framing_known {
             if let Some(header_end) = find_bytes(pending, HTTP_HEADER_END) {
                 if header_end > MAX_HTTP_HEADER_SIZE {
                     return Err(RequestReadError::HeaderTooLarge);
                 }
 
-                let (content_length, has_transfer_encoding) =
-                    request_body_metadata(&pending[..header_end])?;
-                if has_transfer_encoding {
-                    return Err(RequestReadError::NotImplemented);
+                let body_start = header_end + HTTP_HEADER_END.len();
+                match request_body_metadata(&pending[..header_end])?.framing {
+                    RequestBodyFraming::ContentLength(content_length) => {
+                        if content_length > MAX_HTTP_BODY_SIZE {
+                            return Err(RequestReadError::BodyTooLarge);
+                        }
+                        expected_length = Some(
+                            body_start
+                                .checked_add(content_length)
+                                .ok_or(RequestReadError::BadRequest)?,
+                        );
+                    }
+                    RequestBodyFraming::Chunked => chunked_body_start = Some(body_start),
                 }
-                if content_length > MAX_HTTP_BODY_SIZE {
-                    return Err(RequestReadError::BodyTooLarge);
-                }
-                expected_length = Some(
-                    header_end
-                        .checked_add(HTTP_HEADER_END.len())
-                        .and_then(|length| length.checked_add(content_length))
-                        .ok_or(RequestReadError::BadRequest)?,
-                );
+                framing_known = true;
             } else if pending.len() > MAX_HTTP_HEADER_SIZE {
                 return Err(RequestReadError::HeaderTooLarge);
             }
@@ -4347,6 +4364,16 @@ fn read_http_request_buffered(
             && pending.len() >= length
         {
             return Ok(Some(length));
+        }
+
+        if let Some(body_start) = chunked_body_start
+            && let Some((encoded_length, _)) = scan_chunked_body(&pending[body_start..])?
+        {
+            return Ok(Some(
+                body_start
+                    .checked_add(encoded_length)
+                    .ok_or(RequestReadError::BadRequest)?,
+            ));
         }
 
         let remaining = match request_started {
@@ -4430,27 +4457,27 @@ fn write_all_timeout(client: &mut TcpStream, content: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Extracts the request body's declared length and transfer-encoding presence from headers.
+/// Determines the request body's framing from its headers.
 ///
 /// The byte slice must contain the header section without the terminating blank line.
 /// It is interpreted as UTF-8 and each field line after the request line must contain a
 /// colon separator. Header names are compared case-insensitively after trimming. At
-/// most one `Content-Length` field is accepted; its value must parse as `usize`. A
-/// non-empty `Transfer-Encoding` field is recorded so callers can reject transfer
-/// encodings that are not implemented. If no content length exists, the body length is
-/// treated as zero.
+/// most one `Content-Length` field is accepted; its value must parse as `usize`. The
+/// only supported transfer coding is `chunked`; it cannot be combined with a content
+/// length.
 ///
 /// The function does not read bytes from the socket and does not itself enforce the
 /// maximum body limit; callers apply that limit using the returned length.
 ///
 /// Internal examples:
-/// - A single `Content-Length: 12` returns `(12, false)`.
-/// - No Content-Length returns a body length of zero.
-/// - Duplicate Content-Length fields, invalid numbers, malformed lines, or non-UTF-8 headers fail.
-/// - A non-empty Transfer-Encoding field sets the boolean result to true.
-fn request_body_metadata(header: &[u8]) -> Result<(usize, bool), RequestReadError> {
+/// - A single `Content-Length: 12` selects length framing with 12 bytes.
+/// - No Content-Length selects zero-length framing.
+/// - `Transfer-Encoding: chunked` selects chunked framing.
+/// - Duplicate lengths, invalid numbers, malformed lines, or conflicting framing fail.
+fn request_body_metadata(header: &[u8]) -> Result<RequestBodyMetadata, RequestReadError> {
     let header_text = std::str::from_utf8(header).map_err(|_| RequestReadError::BadRequest)?;
     let mut content_length = None;
+    let mut transfer_encoding = None;
     let mut has_transfer_encoding = false;
 
     for line in header_text.lines().skip(1) {
@@ -4473,12 +4500,152 @@ fn request_body_metadata(header: &[u8]) -> Result<(usize, bool), RequestReadErro
             );
         }
 
-        if name.eq_ignore_ascii_case(HTTP_TRANSFER_ENCODING_HEADER) && !value.is_empty() {
+        if name.eq_ignore_ascii_case(HTTP_TRANSFER_ENCODING_HEADER) {
+            if has_transfer_encoding || value.is_empty() {
+                return Err(RequestReadError::BadRequest);
+            }
             has_transfer_encoding = true;
+            transfer_encoding = Some(value);
         }
     }
 
-    Ok((content_length.unwrap_or(0), has_transfer_encoding))
+    let framing = match transfer_encoding {
+        Some(_) if content_length.is_some() => return Err(RequestReadError::BadRequest),
+        Some(encoding) if encoding.eq_ignore_ascii_case("chunked") => RequestBodyFraming::Chunked,
+        Some(_) => return Err(RequestReadError::NotImplemented),
+        None => RequestBodyFraming::ContentLength(content_length.unwrap_or(0)),
+    };
+
+    Ok(RequestBodyMetadata { framing })
+}
+
+fn parse_chunk_size(line: &[u8]) -> Result<usize, RequestReadError> {
+    let size = line.split(|byte| *byte == b';').next().unwrap_or_default();
+    if size.is_empty() || line.iter().any(|byte| *byte < 0x20 || *byte > 0x7e) {
+        return Err(RequestReadError::BadRequest);
+    }
+
+    let mut value = 0usize;
+    for digit in size {
+        let digit = match digit {
+            b'0'..=b'9' => usize::from(*digit - b'0'),
+            b'a'..=b'f' => usize::from(*digit - b'a' + 10),
+            b'A'..=b'F' => usize::from(*digit - b'A' + 10),
+            _ => return Err(RequestReadError::BadRequest),
+        };
+        value = value
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(digit))
+            .ok_or(RequestReadError::BodyTooLarge)?;
+    }
+    if value > MAX_HTTP_BODY_SIZE {
+        return Err(RequestReadError::BodyTooLarge);
+    }
+    Ok(value)
+}
+
+fn scan_chunked_body(body: &[u8]) -> Result<Option<(usize, usize)>, RequestReadError> {
+    let mut cursor = 0usize;
+    let mut decoded_length = 0usize;
+    let max_encoded_length = MAX_HTTP_BODY_SIZE.saturating_add(MAX_HTTP_HEADER_SIZE);
+
+    loop {
+        let Some(line_length) = find_bytes(&body[cursor..], b"\r\n") else {
+            return if body.len().saturating_sub(cursor) > MAX_HTTP_HEADER_SIZE {
+                Err(RequestReadError::HeaderTooLarge)
+            } else {
+                Ok(None)
+            };
+        };
+        if line_length > MAX_HTTP_HEADER_SIZE {
+            return Err(RequestReadError::HeaderTooLarge);
+        }
+
+        let chunk_size = parse_chunk_size(&body[cursor..cursor + line_length])?;
+        cursor = cursor
+            .checked_add(line_length + 2)
+            .ok_or(RequestReadError::BadRequest)?;
+
+        if chunk_size == 0 {
+            let trailer_start = cursor;
+            loop {
+                let Some(trailer_length) = find_bytes(&body[cursor..], b"\r\n") else {
+                    return if body.len().saturating_sub(cursor) > MAX_HTTP_HEADER_SIZE {
+                        Err(RequestReadError::HeaderTooLarge)
+                    } else {
+                        Ok(None)
+                    };
+                };
+                if cursor
+                    .saturating_sub(trailer_start)
+                    .saturating_add(trailer_length + 2)
+                    > MAX_HTTP_HEADER_SIZE
+                {
+                    return Err(RequestReadError::HeaderTooLarge);
+                }
+                if trailer_length == 0 {
+                    return Ok(Some((cursor + 2, decoded_length)));
+                }
+
+                let trailer = std::str::from_utf8(&body[cursor..cursor + trailer_length])
+                    .map_err(|_| RequestReadError::BadRequest)?;
+                let Some((name, value)) = trailer.split_once(':') else {
+                    return Err(RequestReadError::BadRequest);
+                };
+                let name = name.trim();
+                let value = value.trim();
+                if !is_valid_header_name(name)
+                    || !is_valid_header_value(value)
+                    || name.eq_ignore_ascii_case(HTTP_CONTENT_LENGTH_HEADER)
+                    || name.eq_ignore_ascii_case(HTTP_TRANSFER_ENCODING_HEADER)
+                {
+                    return Err(RequestReadError::BadRequest);
+                }
+                cursor += trailer_length + 2;
+            }
+        }
+
+        decoded_length = decoded_length
+            .checked_add(chunk_size)
+            .filter(|length| *length <= MAX_HTTP_BODY_SIZE)
+            .ok_or(RequestReadError::BodyTooLarge)?;
+        let data_end = cursor
+            .checked_add(chunk_size)
+            .ok_or(RequestReadError::BodyTooLarge)?;
+        let chunk_end = data_end
+            .checked_add(2)
+            .ok_or(RequestReadError::BodyTooLarge)?;
+        if chunk_end > body.len() {
+            return Ok(None);
+        }
+        if &body[data_end..chunk_end] != b"\r\n" {
+            return Err(RequestReadError::BadRequest);
+        }
+        cursor = chunk_end;
+        if cursor > max_encoded_length {
+            return Err(RequestReadError::BodyTooLarge);
+        }
+    }
+}
+
+fn decode_chunked_body(body: &[u8]) -> Result<Vec<u8>, RequestReadError> {
+    let (encoded_length, decoded_length) =
+        scan_chunked_body(body)?.ok_or(RequestReadError::BadRequest)?;
+    let mut decoded = Vec::with_capacity(decoded_length);
+    let mut cursor = 0usize;
+    while cursor < encoded_length {
+        let line_length = find_bytes(&body[cursor..encoded_length], b"\r\n")
+            .ok_or(RequestReadError::BadRequest)?;
+        let chunk_size = parse_chunk_size(&body[cursor..cursor + line_length])?;
+        cursor += line_length + 2;
+        if chunk_size == 0 {
+            break;
+        }
+        let data_end = cursor + chunk_size;
+        decoded.extend_from_slice(&body[cursor..data_end]);
+        cursor = data_end + 2;
+    }
+    Ok(decoded)
 }
 
 /// Finds the first start index of `needle` within `haystack`.
@@ -4544,7 +4711,7 @@ fn reuse_request_buffer(backing: Arc<Vec<u8>>, request_length: usize) -> Vec<u8>
 /// Validates and parses a complete HTTP request buffer into Blank's request model.
 ///
 /// The function expects the complete request bytes returned by `read_http_request`,
-/// including the request line, header terminator, and the declared body. It first
+/// including the request line, header terminator, and fully framed body. It first
 /// locates the header boundary and decodes only the header section as UTF-8. The
 /// request line must contain exactly three whitespace-separated parts: method, target,
 /// and HTTP version. The version must be in the supported-version list. Methods in the
@@ -4555,11 +4722,11 @@ fn reuse_request_buffer(backing: Arc<Vec<u8>>, request_length: usize) -> Vec<u8>
 /// Header lines must contain a name/value separator. Names are validated and
 /// lowercased, values are trimmed, and repeated names accumulate multiple values. The
 /// body framing metadata is checked again here so this parser remains guarded when
-/// called directly from tests or other internal code. The body must contain at least
-/// the declared Content-Length bytes and must not exceed the maximum body size.
+/// called directly from tests or other internal code. Length-framed bodies must contain
+/// their declared bytes, and decoded bodies must not exceed the maximum body size.
 ///
-/// After the raw body is sliced, the target is split into a path and an optional query
-/// string. Query data is parsed with the URL-encoded parser. Form data is parsed only
+/// After the body is ranged or decoded, the target is split into a path and an optional
+/// query string. Query data is parsed with the URL-encoded parser. Form data is parsed only
 /// when the first Content-Type value identifies URL-encoded form data or multipart
 /// form data. Other content types leave the form map empty. The result contains a
 /// `BlankReq` whose raw body, headers, route, query, and forms are consistent with the
@@ -4679,26 +4846,28 @@ fn parse_http_request_backed(
 
     // The body length is checked again while parsing so this function
     // remains safe when it is called independently in tests.
-    let (content_length, has_transfer_encoding) =
-        request_body_metadata(&request[..header_end]).map_err(|error| error.response().0)?;
-
-    if has_transfer_encoding {
-        return Err(HTTP_NOT_IMPLEMENTED);
-    }
-
-    if content_length > MAX_HTTP_BODY_SIZE {
-        return Err(HTTP_PAYLOAD_TOO_LARGE);
-    }
-
+    let framing = request_body_metadata(&request[..header_end])
+        .map_err(|error| error.response().0)?
+        .framing;
     let body_start = header_end + HTTP_HEADER_END.len();
-    let body_end = body_start
-        .checked_add(content_length)
-        .ok_or(HTTP_BAD_REQUEST)?;
-
-    if request.len() < body_end {
-        return Err(HTTP_BAD_REQUEST);
-    }
-    let body_range = body_start..body_end;
+    let body = match framing {
+        RequestBodyFraming::ContentLength(content_length) => {
+            if content_length > MAX_HTTP_BODY_SIZE {
+                return Err(HTTP_PAYLOAD_TOO_LARGE);
+            }
+            let body_end = body_start
+                .checked_add(content_length)
+                .ok_or(HTTP_BAD_REQUEST)?;
+            if request.len() < body_end {
+                return Err(HTTP_BAD_REQUEST);
+            }
+            RequestBytes::Backed(body_start..body_end)
+        }
+        RequestBodyFraming::Chunked => RequestBytes::Owned(
+            decode_chunked_body(&request[body_start..]).map_err(|error| error.response().0)?,
+        ),
+    };
+    let body_bytes = body.as_slice(Some(&backing));
 
     // The query string is not part of the route registry key.
     let (path, query_string) = target.split_once('?').unwrap_or((target, ""));
@@ -4713,10 +4882,9 @@ fn parse_http_request_backed(
         let media_type = content_type.split(';').next().unwrap_or("").trim();
 
         if media_type.eq_ignore_ascii_case(CONTENT_TYPE_FORM_URLENCODED) {
-            forms = parse_urlencoded(&request[body_range.clone()]).map_err(|_| HTTP_BAD_REQUEST)?;
+            forms = parse_urlencoded(body_bytes).map_err(|_| HTTP_BAD_REQUEST)?;
         } else if media_type.eq_ignore_ascii_case(CONTENT_TYPE_MULTIPART_FORM_DATA) {
-            forms = parse_multipart_form(&request[body_range.clone()], content_type)
-                .map_err(|_| HTTP_BAD_REQUEST)?;
+            forms = parse_multipart_form(body_bytes, content_type).map_err(|_| HTTP_BAD_REQUEST)?;
         }
     }
 
@@ -4727,7 +4895,7 @@ fn parse_http_request_backed(
             params: HashMap::new(),
             version: RequestText::Backed(version_range),
             headers,
-            body: RequestBytes::Backed(body_range),
+            body,
             backing: Some(backing),
             query,
             forms,
@@ -5332,27 +5500,30 @@ async fn read_http_request_rt(
     let mut buffer = HTTP_BUFFER;
     let mut request_started = (!pending.is_empty()).then(Instant::now);
     let mut expected_length = None;
+    let mut chunked_body_start = None;
+    let mut framing_known = false;
 
     loop {
-        if expected_length.is_none() {
+        if !framing_known {
             if let Some(header_end) = find_bytes(pending, HTTP_HEADER_END) {
                 if header_end > MAX_HTTP_HEADER_SIZE {
                     return Err(RequestReadError::HeaderTooLarge);
                 }
-                let (content_length, has_transfer_encoding) =
-                    request_body_metadata(&pending[..header_end])?;
-                if has_transfer_encoding {
-                    return Err(RequestReadError::NotImplemented);
+                let body_start = header_end + HTTP_HEADER_END.len();
+                match request_body_metadata(&pending[..header_end])?.framing {
+                    RequestBodyFraming::ContentLength(content_length) => {
+                        if content_length > MAX_HTTP_BODY_SIZE {
+                            return Err(RequestReadError::BodyTooLarge);
+                        }
+                        expected_length = Some(
+                            body_start
+                                .checked_add(content_length)
+                                .ok_or(RequestReadError::BadRequest)?,
+                        );
+                    }
+                    RequestBodyFraming::Chunked => chunked_body_start = Some(body_start),
                 }
-                if content_length > MAX_HTTP_BODY_SIZE {
-                    return Err(RequestReadError::BodyTooLarge);
-                }
-                expected_length = Some(
-                    header_end
-                        .checked_add(HTTP_HEADER_END.len())
-                        .and_then(|length| length.checked_add(content_length))
-                        .ok_or(RequestReadError::BadRequest)?,
-                );
+                framing_known = true;
             } else if pending.len() > MAX_HTTP_HEADER_SIZE {
                 return Err(RequestReadError::HeaderTooLarge);
             }
@@ -5361,6 +5532,16 @@ async fn read_http_request_rt(
             && pending.len() >= length
         {
             return Ok(Some(length));
+        }
+
+        if let Some(body_start) = chunked_body_start
+            && let Some((encoded_length, _)) = scan_chunked_body(&pending[body_start..])?
+        {
+            return Ok(Some(
+                body_start
+                    .checked_add(encoded_length)
+                    .ok_or(RequestReadError::BadRequest)?,
+            ));
         }
 
         let remaining = match request_started {
@@ -5481,6 +5662,43 @@ mod runtime_server_tests {
             assert!(response.contains(expected));
             assert_eq!(wait_join(task), Ok(()));
         }
+    }
+
+    #[test]
+    fn runtime_server_decodes_chunked_request_bodies() {
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_func("/upload", |request, response: &mut BlankRes| {
+            response.text(request.body_text().unwrap());
+        });
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(
+                b"POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                  Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                  4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n",
+            )
+            .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.ends_with("Wikipedia"));
+        assert_eq!(wait_join(task), Ok(()));
     }
 
     #[test]

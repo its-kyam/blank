@@ -56,7 +56,8 @@ only after all their steps are green.
 - [x] Add HTTP/1.1 keep-alive, idle timeout, per-connection request cap, and pipelining.
 - [x] Parse requests using borrowed data over a reusable per-connection buffer while
   preserving public getter signatures.
-- [ ] Support chunked request bodies and streaming responses.
+- [x] Decode chunked request bodies with framing and size validation.
+- [ ] Add chunked streaming responses through `BlankRes::stream`.
 - [ ] Add Server-Sent Events.
 - [ ] Add static file serving with MIME types, ETag, conditional requests, dates,
   ranges, and traversal protection.
@@ -179,6 +180,11 @@ only after all their steps are green.
   simple header lookups scan the ranges directly. The server recovers the buffer after
   dispatch when no handler retained a request clone, and copies only pipelined bytes
   when a clone keeps the backing allocation alive.
+- Chunked requests are decoded into owned payload bytes after incremental framing,
+  trailer validation, and size checks. `Content-Length` cannot accompany
+  `Transfer-Encoding`; only `chunked` is supported, while other transfer codings retain
+  the existing 501 response. The reader stops at the terminal chunk so pipelined bytes
+  remain available for the next request.
 - Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
   request context; `BlankReq::state<T>()` returns `None` when absent or requested with
   a different concrete type.

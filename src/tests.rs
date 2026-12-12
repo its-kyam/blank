@@ -151,9 +151,11 @@ macro_rules! server_tests {
             loopback_address, normalize_route, parse_http_request, parse_multipart_form,
             parse_urlencoded, read_http_request, read_http_request_buffered, reap_workers,
             request_body_metadata, url_decode,
+            scan_chunked_body,
             write_service_unavailable,
             Blank, BlankBody, BlankForms, BlankHTML, BlankJSON, BlankReq,
-            BlankRes, BlankServer, BlankText, BlankView, RequestReadError,
+            BlankRes, BlankServer, BlankText, BlankView, RequestBodyFraming,
+            RequestBodyMetadata, RequestReadError,
         };
         use super::{
             BlankError, CONTENT_TYPE_FORM_URLENCODED, CONTENT_TYPE_HTML, CONTENT_TYPE_JSON,
@@ -1634,7 +1636,7 @@ macro_rules! server_tests {
             server_transfer_encoding_not_implemented_test,
             0,
             $some_random_deadline,
-            b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n",
             HTTP_NOT_IMPLEMENTED,
             "Transfer encoding not supported",
         );
@@ -1892,6 +1894,35 @@ macro_rules! server_tests {
         }
 
         #[test]
+        fn server_decodes_chunked_request_bodies() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .route_func("/upload", |request, response: &mut BlankRes| {
+                    response.text(request.body_text().unwrap());
+                })
+                .route_func("/next", replacement_view);
+            let handle = server.serve_async().unwrap();
+            let mut client = BufReader::new(TcpStream::connect(handle.local_addr()).unwrap());
+            client
+                .get_ref()
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client
+                .get_ref()
+                .write_all(
+                    b"POST /upload HTTP/1.1\r\nHost: localhost\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n\
+                      GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            assert!(read_http_response(&mut client).ends_with("Wikipedia"));
+            assert!(read_http_response(&mut client).ends_with("Replacement response"));
+            handle.async_stop().unwrap();
+        }
+
+        #[test]
         fn server_http_10_keep_alive_requires_explicit_opt_in() {
             let mut server = Blank::new();
             server.host("127.0.0.1").port(0).route_func("/", test_view);
@@ -2061,17 +2092,21 @@ macro_rules! server_tests {
             );
         }
 
-        // Tests Content-Length and Transfer-Encoding parsing.
+        // Tests request-body framing and transfer-encoding validation.
         #[test]
         fn request_body_metadata_tests() {
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nContent-Length: 12\r\n"),
-                Ok((12, false))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(12)
+                })
+            );
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\ncontent-length: 0\r\n"),
-                Ok((0, false))
-            ));
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(0)
+                })
+            );
             assert!(matches!(
                 request_body_metadata(
                     b"POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n"
@@ -2086,35 +2121,49 @@ macro_rules! server_tests {
                 request_body_metadata(b"POST / HTTP/1.1\r\nContent-Length: abc\r\n"),
                 Err(RequestReadError::BadRequest)
             ));
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n"),
-                Ok((0, true))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::Chunked
+                })
+            );
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nTransfer-Encoding:\r\n"),
-                Ok((0, false))
-            ));
+                Err(RequestReadError::BadRequest)
+            );
+            assert_eq!(
+                request_body_metadata(
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n"
+                ),
+                Err(RequestReadError::NotImplemented)
+            );
         }
 
         // Tests Content-Length parsing at numeric and protocol boundaries.
         #[test]
         fn request_body_metadata_boundary_tests() {
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(b"GET / HTTP/1.1\r\n"),
-                Ok((0, false))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(0)
+                })
+            );
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\nContent-Length:  42  \r\n"),
-                Ok((42, false))
-            ));
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(42)
+                })
+            );
 
             // The largest usize is valid as a parsed number, even though the
             // request reader will reject it as larger than Blank's body limit.
             let largest = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n", usize::MAX);
-            assert!(matches!(
+            assert_eq!(
                 request_body_metadata(largest.as_bytes()),
-                Ok((length, false)) if length == usize::MAX
-            ));
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::ContentLength(usize::MAX)
+                })
+            );
 
             // A value larger than usize cannot be represented.
             let overflow = format!("POST / HTTP/1.1\r\nContent-Length: {}0\r\n", usize::MAX);
@@ -2123,17 +2172,68 @@ macro_rules! server_tests {
                 Err(RequestReadError::BadRequest)
             ));
 
-            // Transfer-Encoding is recognized regardless of header casing.
-            assert!(matches!(
+            // Transfer-Encoding is recognized regardless of header casing, but cannot
+            // be combined with Content-Length.
+            assert_eq!(
                 request_body_metadata(b"POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n"),
-                Ok((0, true))
-            ));
-            assert!(matches!(
+                Ok(RequestBodyMetadata {
+                    framing: RequestBodyFraming::Chunked
+                })
+            );
+            assert_eq!(
                 request_body_metadata(
                     b"POST / HTTP/1.1\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n"
                 ),
-                Ok((1, true))
-            ));
+                Err(RequestReadError::BadRequest)
+            );
+        }
+
+        #[test]
+        fn chunked_body_parser_tests() {
+            let framed = b"4;source=test\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: ok\r\n\r\n";
+            for end in 0..framed.len() {
+                assert_eq!(
+                    scan_chunked_body(&framed[..end]),
+                    Ok(None),
+                    "prefix of length {end} must remain incomplete"
+                );
+            }
+            assert_eq!(scan_chunked_body(framed), Ok(Some((framed.len(), 9))));
+
+            let request = parse_request(
+                b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  4;source=test\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Checksum: ok\r\n\r\n",
+            )
+            .unwrap();
+            assert_eq!(request.body(), b"Wikipedia");
+
+            for body in [
+                &b"Z\r\nbad\r\n0\r\n\r\n"[..],
+                &b"3\r\nab\r\n0\r\n\r\n"[..],
+                &b"1\r\naXX0\r\n\r\n"[..],
+                &b"0\r\nContent-Length: 1\r\n\r\n"[..],
+            ] {
+                let mut request =
+                    b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                request.extend_from_slice(body);
+                assert_eq!(parse_request(&request), Err(HTTP_BAD_REQUEST));
+            }
+
+            let oversized = format!("{:x}\r\n", MAX_HTTP_BODY_SIZE + 1);
+            let mut request = b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+                .to_vec();
+            request.extend_from_slice(oversized.as_bytes());
+            assert_eq!(parse_request(&request), Err(HTTP_PAYLOAD_TOO_LARGE));
+
+            let large_body = vec![b'x'; MAX_HTTP_HEADER_SIZE + 1];
+            let mut request = format!(
+                "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                large_body.len()
+            )
+            .into_bytes();
+            request.extend_from_slice(&large_body);
+            request.extend_from_slice(b"\r\n0\r\nX-Checksum: ok\r\n\r\n");
+            assert_eq!(parse_request(&request).unwrap().body(), large_body);
         }
 
         // Tests the exact accepted and rejected request-body size boundaries.
@@ -2309,7 +2409,7 @@ macro_rules! server_tests {
             let mut writer = TcpStream::connect(address).unwrap();
             let (mut reader, _) = listener.accept().unwrap();
             writer
-                .write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .write_all(b"POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
                 .unwrap();
             assert!(matches!(
                 read_http_request(&mut reader),
