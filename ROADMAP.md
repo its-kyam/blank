@@ -28,7 +28,7 @@ only after all their steps are green.
 - [x] Add a segment trie for static paths, `:param` segments, and `*catch-all`
   segments, with static > param > catch-all precedence, percent-decoding, request
   parameter accessors, and clear panic behavior for conflicting registrations.
-- [ ] Store capturing, thread-safe handlers while keeping the `BlankView` function
+- [x] Store capturing, thread-safe handlers while keeping the `BlankView` function
   pointer API source-compatible.
 - [ ] Add typed application state through `Blank::state(T)` and `rq.state::<T>()`.
 - [ ] Add global and route-group before/after middleware; run hooks for 404 and 405.
@@ -169,3 +169,6 @@ only after all their steps are green.
 - Catch-all patterns must be terminal and match a remaining slash-separated component.
   Percent-decoding is applied to captured values only; `+` remains literal in paths,
   and malformed escapes on a matched parameter route produce 400.
+- Registered handlers are stored as `Arc<dyn Fn + Send + Sync>` so cloned router
+  snapshots share captures. `BlankView` remains the function-pointer alias accepted by
+  route builders; registration APIs are generic over thread-safe `'static` closures.

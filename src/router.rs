@@ -5,8 +5,11 @@
 //! route handlers; request matching returns decoded parameters alongside the selected
 //! handler or the allowed-method list.
 
-use crate::server::BlankView;
+use crate::server::{BlankReq, BlankRes};
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+pub(crate) type Handler = Arc<dyn Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static>;
 
 #[derive(Clone)]
 pub(crate) struct Router {
@@ -30,13 +33,13 @@ struct ParameterEdge {
 
 #[derive(Clone, Default)]
 struct RouteHandlers {
-    any_method: Option<BlankView>,
-    methods: HashMap<String, BlankView>,
+    any_method: Option<Handler>,
+    methods: HashMap<String, Handler>,
 }
 
 pub(crate) enum RouteMatch {
     View {
-        view: BlankView,
+        view: Handler,
         params: HashMap<String, String>,
     },
     MethodNotAllowed {
@@ -84,14 +87,14 @@ impl Default for Router {
 }
 
 impl Router {
-    pub(crate) fn add_any(&mut self, path: &str, view: BlankView) {
+    pub(crate) fn add_any(&mut self, path: &str, view: Handler) {
         let handlers = self.insert_path(path);
         if handlers.any_method.replace(view).is_none() {
             self.route_count += 1;
         }
     }
 
-    pub(crate) fn add_method(&mut self, path: &str, method: &str, view: BlankView) {
+    pub(crate) fn add_method(&mut self, path: &str, method: &str, view: Handler) {
         let handlers = self.insert_path(path);
         if handlers.methods.insert(method.to_string(), view).is_none() {
             self.route_count += 1;
@@ -130,12 +133,12 @@ impl Router {
                 .methods
                 .get("HEAD")
                 .or_else(|| handlers.methods.get("GET"))
-                .copied()
+                .cloned()
         } else {
-            handlers.methods.get(method).copied()
+            handlers.methods.get(method).cloned()
         };
 
-        if let Some(view) = view.or(handlers.any_method) {
+        if let Some(view) = view.or_else(|| handlers.any_method.clone()) {
             return Ok(RouteMatch::View { view, params });
         }
 
@@ -367,6 +370,11 @@ fn remove_path(node: &mut Node, segments: &[&str], index: usize) -> usize {
 mod tests {
     use super::{RouteMatch, Router};
     use crate::server::{BlankReq, BlankRes};
+    use std::sync::Arc;
+
+    fn add_any(router: &mut Router, path: &str, view: fn(&BlankReq, &mut BlankRes)) {
+        router.add_any(path, Arc::new(view));
+    }
 
     fn static_view(_: &BlankReq, out: &mut BlankRes) {
         out.text("static");
@@ -383,9 +391,9 @@ mod tests {
     #[test]
     fn static_routes_precede_parameters_and_catch_all() {
         let mut router = Router::default();
-        router.add_any("/users/*rest", catch_all_view);
-        router.add_any("/users/:id", parameter_view);
-        router.add_any("/users/new", static_view);
+        add_any(&mut router, "/users/*rest", catch_all_view);
+        add_any(&mut router, "/users/:id", parameter_view);
+        add_any(&mut router, "/users/new", static_view);
 
         let RouteMatch::View { view, params } = router.resolve("/users/new", "GET").unwrap() else {
             panic!("static route should match");
@@ -415,7 +423,7 @@ mod tests {
     #[test]
     fn parameter_values_are_percent_decoded_without_plus_conversion() {
         let mut router = Router::default();
-        router.add_any("/items/:value", parameter_view);
+        add_any(&mut router, "/items/:value", parameter_view);
 
         let RouteMatch::View { params, .. } = router.resolve("/items/a%2Fb+z", "GET").unwrap()
         else {
@@ -429,16 +437,16 @@ mod tests {
     #[should_panic(expected = "conflicting parameter names")]
     fn conflicting_parameter_names_fail_at_registration() {
         let mut router = Router::default();
-        router.add_any("/users/:id", parameter_view);
-        router.add_any("/users/:name", parameter_view);
+        add_any(&mut router, "/users/:id", parameter_view);
+        add_any(&mut router, "/users/:name", parameter_view);
     }
 
     #[test]
     fn removing_parameter_routes_prunes_their_conflicting_edges() {
         let mut router = Router::default();
-        router.add_any("/users/:id", parameter_view);
+        add_any(&mut router, "/users/:id", parameter_view);
         assert!(router.remove_path("/users/:id"));
-        router.add_any("/users/:name", parameter_view);
+        add_any(&mut router, "/users/:name", parameter_view);
         assert_eq!(router.route_count(), 1);
     }
 }

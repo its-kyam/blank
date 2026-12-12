@@ -729,6 +729,28 @@ macro_rules! server_tests {
             handle.async_stop().unwrap();
         }
 
+        #[test]
+        fn server_capturing_handler_test() {
+            let greeting = String::from("captured handler state");
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).get(
+                "/capture",
+                move |_, response: &mut BlankRes| {
+                    response.text(greeting.clone());
+                },
+            );
+
+            let handle = server.serve_async().unwrap();
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /capture HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            assert!(String::from_utf8(response)
+                .unwrap()
+                .ends_with("captured handler state"));
+            handle.async_stop().unwrap();
+        }
+
         // Tests whether BlankReq's default value and every accessor work.
         #[test]
         fn blank_request_default_test() {

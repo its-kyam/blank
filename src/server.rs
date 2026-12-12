@@ -921,15 +921,13 @@ impl BlankReq {
     }
 }
 
-/// The function signature accepted by [`Blank::route_func`].
+/// Compatibility function-pointer type accepted by Blank's route builders.
 ///
 /// A view receives a shared reference to the parsed request and a mutable reference to
 /// a response builder. The request can be inspected but not modified; the response is
 /// the place where the handler chooses a status, body, content type, headers, cookies,
-/// or redirect. A view is a plain function pointer (`fn`), not a capturing closure or a
-/// dynamically allocated trait object. State needed by a view must therefore be
-/// available through other program-level mechanisms or represented by a plain function
-/// that can access it.
+/// or redirect. Route builders accept this function-pointer type as well as capturing
+/// closures. Handlers are stored as shared, thread-safe callables.
 ///
 /// The view does not write to the TCP stream. After the function returns, Blank
 /// serializes the response and writes it on the connection worker.
@@ -949,10 +947,12 @@ impl BlankReq {
 /// ```
 ///
 /// ```
-/// use blank_web::{BlankReq, BlankRes};
-/// fn api_status(_request: &BlankReq, response: &mut BlankRes) {
-///     response.status("200 OK").json(r#"{"status":"ready"}"#);
-/// }
+/// use blank_web::{Blank, BlankRes};
+/// let greeting = String::from("hello");
+/// let mut app = Blank::new();
+/// app.get("/", move |_, response: &mut BlankRes| {
+///     response.text(greeting.clone());
+/// });
 /// ```
 pub type BlankView = fn(rq: &BlankReq, out: &mut BlankRes);
 
@@ -2287,7 +2287,8 @@ macro_rules! http_return {
 /// A configurable HTTP server and route registry.
 ///
 /// `Blank` stores the local bind host, TCP port, and a segment-trie route registry.
-/// Route handlers are [`BlankView`] function pointers. It is the main entry point for creating a server:
+/// Route handlers are shared, thread-safe callables; [`BlankView`] remains available
+/// as a function-pointer alias for compatibility. It is the main entry point for creating a server:
 /// configure the bind address, register views, and then choose a blocking or
 /// background-thread serving method.
 ///
@@ -2526,14 +2527,20 @@ impl Blank {
     /// app.route_func("/static/*path", user);
     /// assert_eq!(app.route_count(), 2);
     /// ```
-    pub fn route_func(&mut self, route: &str, view: BlankView) -> &mut Self {
-        self.router.add_any(&normalize_route(route), view);
+    pub fn route_func<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
+        self.router.add_any(&normalize_route(route), Arc::new(view));
         self
     }
 
-    fn route_method(&mut self, route: &str, method: &str, view: BlankView) -> &mut Self {
+    fn route_method<F>(&mut self, route: &str, method: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.router
-            .add_method(&normalize_route(route), method, view);
+            .add_method(&normalize_route(route), method, Arc::new(view));
         self
     }
 
@@ -2552,7 +2559,10 @@ impl Blank {
     /// app.get("/", index);
     /// assert!(app.has_route("/"));
     /// ```
-    pub fn get(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn get<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_GET, view)
     }
 
@@ -2570,7 +2580,10 @@ impl Blank {
     /// app.post("/items", create);
     /// assert!(app.has_route("/items"));
     /// ```
-    pub fn post(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn post<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_POST, view)
     }
 
@@ -2588,7 +2601,10 @@ impl Blank {
     /// app.put("/items/1", replace);
     /// assert!(app.has_route("/items/1"));
     /// ```
-    pub fn put(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn put<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_PUT, view)
     }
 
@@ -2606,7 +2622,10 @@ impl Blank {
     /// app.patch("/items/1", update);
     /// assert!(app.has_route("/items/1"));
     /// ```
-    pub fn patch(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn patch<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_PATCH, view)
     }
 
@@ -2624,7 +2643,10 @@ impl Blank {
     /// app.delete("/items/1", remove);
     /// assert!(app.has_route("/items/1"));
     /// ```
-    pub fn delete(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn delete<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_DELETE, view)
     }
 
@@ -2642,7 +2664,10 @@ impl Blank {
     /// app.head("/items", metadata);
     /// assert!(app.has_route("/items"));
     /// ```
-    pub fn head(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn head<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_HEAD, view)
     }
 
@@ -2660,7 +2685,10 @@ impl Blank {
     /// app.options("/items", options);
     /// assert!(app.has_route("/items"));
     /// ```
-    pub fn options(&mut self, route: &str, view: BlankView) -> &mut Self {
+    pub fn options<F>(&mut self, route: &str, view: F) -> &mut Self
+    where
+        F: Fn(&BlankReq, &mut BlankRes) + Send + Sync + 'static,
+    {
         self.route_method(route, HTTP_METHOD_OPTIONS, view)
     }
 
