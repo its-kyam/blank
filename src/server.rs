@@ -125,7 +125,7 @@ use std::ops::{Deref, Range};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -1344,11 +1344,12 @@ blank_output!(BlankText, CONTENT_TYPE_TEXT);
 ///
 /// The enum keeps the body representation and its default media type together. Textual
 /// variants wrap their content in a dedicated output type, allowing JSON, HTML, and
-/// plain text to retain distinct default content types. The binary variant stores raw
-/// bytes and defaults to `application/octet-stream`.
+/// plain text to retain distinct default content types. Binary and streaming variants
+/// default to `application/octet-stream`.
 ///
 /// This type is private because callers configure response bodies through
-/// [`BlankRes::json`], [`BlankRes::html`], [`BlankRes::text`], and [`BlankRes::binary`];
+/// [`BlankRes::json`], [`BlankRes::html`], [`BlankRes::text`], [`BlankRes::binary`],
+/// and [`BlankRes::stream`];
 /// they do not need to construct or match this enum directly. The methods below are the
 /// common internal interface used by the response serializer.
 ///
@@ -1358,6 +1359,7 @@ blank_output!(BlankText, CONTENT_TYPE_TEXT);
 /// - A call to `response.html("<p>hello</p>")` selects `BlankBody::Html`.
 /// - A call to `response.text("hello")` selects `BlankBody::Text`.
 /// - A call to `response.binary(vec![0, 1, 2])` selects `BlankBody::Binary`.
+/// - A call to `response.stream(chunks)` selects `BlankBody::Stream`.
 ///
 /// These are descriptions of the internal variants; application code should use the
 /// `BlankRes` methods rather than the private enum directly.
@@ -1371,33 +1373,67 @@ enum BlankBody {
     Text(BlankText),
     /// Arbitrary bytes, using `application/octet-stream` unless overridden on `BlankRes`.
     Binary(Vec<u8>),
+    /// Lazily produced chunks, framed by the response writer using chunked encoding.
+    Stream(StreamBody),
 }
+
+#[derive(Clone)]
+struct StreamBody(Arc<Mutex<Box<dyn Iterator<Item = Vec<u8>> + Send>>>);
+
+impl StreamBody {
+    fn new(iterator: impl Iterator<Item = Vec<u8>> + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Box::new(iterator))))
+    }
+
+    fn next_chunk(&self) -> Option<Vec<u8>> {
+        self.0
+            .lock()
+            .expect("stream response iterator mutex was poisoned")
+            .next()
+    }
+}
+
+impl fmt::Debug for StreamBody {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("StreamBody").finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for StreamBody {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for StreamBody {}
 
 impl BlankBody {
     /// Returns the selected body as bytes for HTTP serialization.
     ///
     /// Textual variants expose the UTF-8 bytes of their stored `String`; the binary
     /// variant already contains bytes and is returned without an encoding conversion.
-    /// The returned slice borrows the enum's stored content, so serialization can write
-    /// it without making another body copy. This method intentionally hides which
-    /// variant is active from the response writer.
+    /// Streaming bodies return an empty slice because their iterator is consumed by
+    /// the socket writer. Other returned slices borrow the enum's stored content, so
+    /// serialization can write it without making another body copy.
     ///
     /// Internal examples:
     /// - `Text("hello")` yields the bytes for `hello`.
     /// - `Binary(vec![0, 255])` yields those exact two bytes, including the non-text byte.
+    /// - A streaming body yields an empty slice until its iterator is written.
     fn content(&self) -> &[u8] {
         match self {
             Self::Json(content) => content.content().as_bytes(),
             Self::Html(content) => content.content().as_bytes(),
             Self::Text(content) => content.content().as_bytes(),
             Self::Binary(content) => content,
+            Self::Stream(_) => &[],
         }
     }
 
     /// Returns the default media type implied by the active body variant.
     ///
     /// JSON, HTML, and text variants use the constants attached to their corresponding
-    /// generated output wrappers. Binary data uses the octet-stream constant. A
+    /// generated output wrappers. Binary and streaming bodies use the octet-stream constant. A
     /// `BlankRes` may separately carry a custom content type; in that case
     /// [`BlankRes::response_content_type`] selects the override instead of this default.
     ///
@@ -1411,6 +1447,14 @@ impl BlankBody {
             Self::Html(_) => BlankHTML::CONTENT_TYPE,
             Self::Text(_) => BlankText::CONTENT_TYPE,
             Self::Binary(_) => CONTENT_TYPE_OCTET_STREAM,
+            Self::Stream(_) => CONTENT_TYPE_OCTET_STREAM,
+        }
+    }
+
+    fn stream(&self) -> Option<StreamBody> {
+        match self {
+            Self::Stream(stream) => Some(stream.clone()),
+            _ => None,
         }
     }
 }
@@ -1424,8 +1468,9 @@ impl BlankBody {
 ///
 /// A newly created response has status `200 OK`, an empty plain-text body, and no
 /// additional headers. Calling a body setter replaces the previous body. `json`,
-/// `html`, and `text` select their corresponding default media types; `binary` selects
-/// octet-stream. Calling `content_type` overrides the media type used during output.
+/// `html`, and `text` select their corresponding default media types; `binary` and
+/// `stream` select octet-stream. Calling `content_type` overrides the media type used
+/// during output.
 /// The response methods return `&mut Self`, so configuration calls can be chained.
 ///
 /// Header helpers normalize accepted names to lowercase. `header` appends a value,
@@ -1472,8 +1517,8 @@ pub struct BlankRes {
     /// string, so callers of `status` are responsible for supplying a valid value.
     status: &'static str,
 
-    /// Owned response payload and its default media type. Text and binary variants
-    /// remain distinct so the serializer can write arbitrary bytes without text conversion.
+    /// Response payload and its default media type. Text and binary variants remain
+    /// distinct; stream variants hold an iterator consumed by the socket writer.
     body: BlankBody,
 
     /// Additional application-configured response headers. Keys are lowercase and
@@ -1628,6 +1673,43 @@ impl BlankRes {
     pub fn binary(&mut self, content: impl Into<Vec<u8>>) -> &mut Self {
         self.body = BlankBody::Binary(content.into());
         self.content_type = Some(CONTENT_TYPE_OCTET_STREAM.to_string());
+        self
+    }
+
+    /// Streams lazily produced byte chunks using HTTP chunked transfer encoding.
+    ///
+    /// The iterator is consumed only after the response headers have been written.
+    /// Each non-empty item becomes one HTTP chunk; empty items are skipped, and the
+    /// server writes the terminating chunk when the iterator ends. This avoids
+    /// buffering the complete response in memory. The default content type is
+    /// `application/octet-stream`; call [`BlankRes::content_type`] to override it.
+    ///
+    /// Calling this method replaces any previously configured body and clears a prior
+    /// custom content type. The iterator must be owned and `Send + 'static` because
+    /// responses may be moved to runtime workers. It is synchronous: use short,
+    /// non-blocking iterator steps, and do not perform blocking I/O inside it. Cloning
+    /// a response shares the iterator's progress.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::BlankRes;
+    ///
+    /// let mut response = BlankRes::new();
+    /// response.stream([b"first ".to_vec(), b"second".to_vec()]);
+    /// assert!(response.body().is_empty());
+    /// assert_eq!(response.response_content_type(), "application/octet-stream");
+    /// ```
+    pub fn stream<I, B>(&mut self, chunks: I) -> &mut Self
+    where
+        I: IntoIterator<Item = B>,
+        I::IntoIter: Send + 'static,
+        B: Into<Vec<u8>> + Send + 'static,
+    {
+        self.body = BlankBody::Stream(StreamBody::new(
+            chunks.into_iter().map(|chunk| chunk.into()),
+        ));
+        self.content_type = None;
         self
     }
 
@@ -2365,9 +2447,9 @@ impl BlankRes {
     /// Returns the current response body as bytes.
     ///
     /// Textual response variants are exposed as their UTF-8 bytes; the binary variant
-    /// is exposed unchanged. The slice borrows the response and is useful for tests,
-    /// inspection, and code that needs to verify the configured payload before the
-    /// server serializes it. It does not include HTTP headers or the status line.
+    /// is exposed unchanged. A streaming response returns an empty slice because its
+    /// iterator is consumed only when the server writes the response. The slice borrows
+    /// the response and does not include HTTP headers or the status line.
     ///
     /// # Examples
     ///
@@ -2392,7 +2474,8 @@ impl BlankRes {
     ///
     /// If a custom content type was accepted through [`BlankRes::content_type`], that
     /// value is returned. Otherwise, the method returns the default associated with the
-    /// active body variant: JSON, HTML, plain text, or octet-stream for binary bytes.
+    /// active body variant: JSON, HTML, plain text, or octet-stream for binary and
+    /// streaming bodies.
     /// The returned string is borrowed from the response or from a static constant.
     ///
     /// # Examples
@@ -2522,14 +2605,13 @@ fn is_valid_cookie_value(value: &str) -> bool {
 // Serializes a response into the exact byte sequence written to a client socket.
 //
 // This private macro centralizes response framing so normal view responses, parser
-// errors, and overload responses use the same wire format. Its five arguments are the
-// status value, a byte slice for the body, the content-type value, a map of additional
-// response headers, and whether to append the body. The optional sixth argument
-// overrides the default close directive. It calculates Content-Length from the body byte count
-// (not from a character count), emits the configured HTTP version and standard
-// Connection header, appends every stored additional-header value except Connection
-// (which is managed by the server), writes the blank line that ends the header section,
-// and appends the body bytes when requested.
+// errors, and overload responses use the same wire format. Its arguments are the status
+// value, a byte slice for the body, content type, application headers, whether to append
+// the body, an optional connection directive, and an optional chunked-framing flag.
+// Fixed bodies use Content-Length; streaming bodies use Transfer-Encoding: chunked.
+// It appends every stored application header except Connection (which is managed by the
+// server), writes the blank line that ends the header section, and appends fixed body
+// bytes when requested.
 //
 // The body argument is treated as bytes from the start. This is important for binary
 // responses: converting the body to text would corrupt arbitrary byte sequences.
@@ -2554,7 +2636,8 @@ macro_rules! http_return {
             $content_type,
             $headers,
             $include_body,
-            HTTP_CONNECTION_CLOSE
+            HTTP_CONNECTION_CLOSE,
+            false
         )
     };
     (
@@ -2564,18 +2647,42 @@ macro_rules! http_return {
         $headers:expr,
         $include_body:expr,
         $connection:expr
+    ) => {
+        http_return!(
+            $res_code,
+            $content,
+            $content_type,
+            $headers,
+            $include_body,
+            $connection,
+            false
+        )
+    };
+    (
+        $res_code:expr,
+        $content:expr,
+        $content_type:expr,
+        $headers:expr,
+        $include_body:expr,
+        $connection:expr,
+        $chunked:expr
     ) => {{
         // Keep the body as bytes so binary responses remain intact.
         let content: &[u8] = $content;
         let include_body: bool = $include_body;
+        let chunked: bool = $chunked;
+        let framing_header = if chunked {
+            "Transfer-Encoding: chunked\r\n".to_string()
+        } else {
+            format!("{}: {}\r\n", HTTP_RESPONSE_CONTENT_LENGTH, content.len())
+        };
 
         // Make the response line and standard headers.
         let mut response = format!(
-            "{} {}\r\n{}: {}\r\n{}: {}\r\n{}: {}\r\n",
+            "{} {}\r\n{}{}: {}\r\n{}: {}\r\n",
             HTTP_RESPONSE_VERSION,
             $res_code,
-            HTTP_RESPONSE_CONTENT_LENGTH,
-            content.len(),
+            framing_header,
             HTTP_RESPONSE_CONTENT_TYPE,
             $content_type,
             HTTP_RESPONSE_CONNECTION,
@@ -2601,6 +2708,82 @@ macro_rules! http_return {
 
         response
     }};
+}
+
+fn serialize_response(
+    response: &BlankRes,
+    is_head_request: bool,
+    connection: &str,
+) -> (Vec<u8>, Option<StreamBody>) {
+    let stream = response.body.stream();
+    let chunked = stream.is_some();
+    let content = if chunked {
+        &[][..]
+    } else {
+        response.body.content()
+    };
+    let bytes = http_return!(
+        response.status,
+        content,
+        response.response_content_type(),
+        &response.headers,
+        !is_head_request && !chunked,
+        connection,
+        chunked
+    );
+    (bytes, if is_head_request { None } else { stream })
+}
+
+fn next_stream_chunk(stream: &StreamBody) -> Option<Vec<u8>> {
+    loop {
+        let chunk = stream.next_chunk()?;
+        if !chunk.is_empty() {
+            return Some(chunk);
+        }
+    }
+}
+
+fn write_chunked_stream_timeout(client: &mut TcpStream, stream: &StreamBody) -> io::Result<()> {
+    while let Some(chunk) = next_stream_chunk(stream) {
+        write_all_timeout(client, format!("{:x}\r\n", chunk.len()).as_bytes())?;
+        write_all_timeout(client, &chunk)?;
+        write_all_timeout(client, HTTP_LINE_END)?;
+    }
+    write_all_timeout(client, b"0\r\n\r\n")
+}
+
+#[cfg(target_os = "linux")]
+async fn write_all_timeout_rt(
+    client: &mut RuntimeTcpStream,
+    timers: &TimerHandle,
+    content: &[u8],
+) -> io::Result<()> {
+    match timers
+        .timeout(
+            client.write_all(content),
+            Duration::from_millis(HTTP_WRITE_TIMEOUT_MS),
+        )
+        .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error),
+        Err(TimeoutError::Elapsed) => Err(io::Error::from(io::ErrorKind::TimedOut)),
+        Err(TimeoutError::Timer(_)) => Err(io::Error::other("runtime timer failed")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn write_chunked_stream_rt(
+    client: &mut RuntimeTcpStream,
+    timers: &TimerHandle,
+    stream: &StreamBody,
+) -> io::Result<()> {
+    while let Some(chunk) = next_stream_chunk(stream) {
+        write_all_timeout_rt(client, timers, format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+        write_all_timeout_rt(client, timers, &chunk).await?;
+        write_all_timeout_rt(client, timers, HTTP_LINE_END).await?;
+    }
+    write_all_timeout_rt(client, timers, b"0\r\n\r\n").await
 }
 
 /// A configurable HTTP server and route registry.
@@ -5226,7 +5409,7 @@ fn handle_connection(
         let backing = Arc::new(std::mem::take(&mut pending));
         let is_head_request = backing[..request_length].starts_with(b"HEAD ");
 
-        let (response, keep_alive) =
+        let (response, keep_alive, stream) =
             match parse_http_request_backed(Arc::clone(&backing), request_length) {
                 Ok(mut request) => {
                     request.request.state = RequestState(state.clone());
@@ -5292,17 +5475,8 @@ fn handle_connection(
                     } else {
                         HTTP_CONNECTION_CLOSE
                     };
-                    (
-                        http_return!(
-                            out.status,
-                            out.body.content(),
-                            out.response_content_type(),
-                            &out.headers,
-                            !is_head_request,
-                            connection
-                        ),
-                        keep_alive,
-                    )
+                    let (response, stream) = serialize_response(&out, is_head_request, connection);
+                    (response, keep_alive, stream)
                 }
                 Err(status) => {
                     let body = match status {
@@ -5323,12 +5497,21 @@ fn handle_connection(
                             !is_head_request
                         ),
                         false,
+                        None,
                     )
                 }
             };
 
         // A failed client write ends this connection worker.
-        if write_all_timeout(&mut client, &response).is_err() || !keep_alive {
+        if write_all_timeout(&mut client, &response).is_err() {
+            break;
+        }
+        if let Some(stream) = stream
+            && write_chunked_stream_timeout(&mut client, &stream).is_err()
+        {
+            break;
+        }
+        if !keep_alive {
             break;
         }
         pending = reuse_request_buffer(backing, request_length);
@@ -5377,7 +5560,7 @@ async fn handle_connection_rt(
         let backing = Arc::new(std::mem::take(&mut pending));
         let is_head_request = backing[..request_length].starts_with(b"HEAD ");
 
-        let (response, keep_alive) =
+        let (response, keep_alive, stream) =
             match parse_http_request_backed(Arc::clone(&backing), request_length) {
                 Ok(mut request) => {
                     request.request.state = RequestState(state.clone());
@@ -5442,17 +5625,8 @@ async fn handle_connection_rt(
                     } else {
                         HTTP_CONNECTION_CLOSE
                     };
-                    (
-                        http_return!(
-                            out.status,
-                            out.body.content(),
-                            out.response_content_type(),
-                            &out.headers,
-                            !is_head_request,
-                            connection
-                        ),
-                        keep_alive,
-                    )
+                    let (response, stream) = serialize_response(&out, is_head_request, connection);
+                    (response, keep_alive, stream)
                 }
                 Err(status) => {
                     let body = match status {
@@ -5472,6 +5646,7 @@ async fn handle_connection_rt(
                             !is_head_request
                         ),
                         false,
+                        None,
                     )
                 }
             };
@@ -5482,8 +5657,17 @@ async fn handle_connection_rt(
                 .timeout(write, Duration::from_millis(HTTP_WRITE_TIMEOUT_MS))
                 .await,
             Ok(Ok(()))
-        ) || !keep_alive
+        ) {
+            return;
+        }
+        if let Some(stream) = stream
+            && write_chunked_stream_rt(&mut client, &timers, &stream)
+                .await
+                .is_err()
         {
+            return;
+        }
+        if !keep_alive {
             return;
         }
         pending = reuse_request_buffer(backing, request_length);
@@ -5698,6 +5882,42 @@ mod runtime_server_tests {
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert!(response.ends_with("Wikipedia"));
+        assert_eq!(wait_join(task), Ok(()));
+    }
+
+    #[test]
+    fn runtime_server_streams_response_chunks() {
+        let executor = Executor::new(2).unwrap();
+        let mut listener = executor.tcp_listener(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut app = Blank::new();
+        app.route_func("/stream", |_, response: &mut BlankRes| {
+            response.stream([b"runtime ".to_vec(), b"stream".to_vec()]);
+        });
+        let routes = Arc::new(app.router.clone());
+        let middleware = Arc::new(app.middleware.clone());
+        let timers = executor.timer_handle();
+
+        let mut client = TcpStream::connect(address).unwrap();
+        client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let (stream, _) = executor.block_on(listener.accept()).unwrap();
+        let task = executor.spawn(handle_connection_rt(
+            stream,
+            routes,
+            app.state.clone(),
+            middleware,
+            timers,
+            ActiveConnection(Arc::new(AtomicUsize::new(1))),
+        ));
+
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        let header_end = find_bytes(&response, HTTP_HEADER_END).unwrap();
+        let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+        assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(response.ends_with(b"8\r\nruntime \r\n6\r\nstream\r\n0\r\n\r\n"));
         assert_eq!(wait_join(task), Ok(()));
     }
 

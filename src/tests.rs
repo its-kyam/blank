@@ -1058,6 +1058,17 @@ macro_rules! server_tests {
             // Invalid content types must not replace the previous value.
             response.content_type("text/plain\r\nInjected: true");
             assert_eq!(response.response_content_type(), "application/custom");
+
+            response.stream([b"first".to_vec(), Vec::new(), b"second".to_vec()]);
+            assert!(response.body().is_empty());
+            assert_eq!(response.response_content_type(), CONTENT_TYPE_OCTET_STREAM);
+            let BlankBody::Stream(stream) = &response.body else {
+                panic!("stream body should replace the previous binary body");
+            };
+            assert_eq!(stream.next_chunk(), Some(b"first".to_vec()));
+            assert_eq!(stream.next_chunk(), Some(Vec::new()));
+            assert_eq!(stream.next_chunk(), Some(b"second".to_vec()));
+            assert_eq!(stream.next_chunk(), None);
         }
 
         // Tests whether every HTTP status builder and status code is available.
@@ -1352,6 +1363,38 @@ macro_rules! server_tests {
             assert!(headers.contains("Content-Type: application/octet-stream"));
             assert!(headers.contains("Connection: close"));
             assert_eq!(body, &[0x00, 0x7f, 0x80, 0xff]);
+        }
+
+        #[test]
+        fn server_streams_response_chunks_and_strips_head_body() {
+            let mut server = Blank::new();
+            server.host("127.0.0.1").port(0).get("/stream", |_, response| {
+                response.stream([b"Hello".to_vec(), Vec::new(), b" world".to_vec()]);
+            });
+            let handle = server.serve_async().unwrap();
+
+            let response = send_raw_request(
+                handle.local_addr(),
+                b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&response[..header_end]).unwrap();
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(!headers.contains("Content-Length:"));
+            assert_eq!(
+                &response[header_end + 4..],
+                b"5\r\nHello\r\n6\r\n world\r\n0\r\n\r\n"
+            );
+
+            let head_response = send_raw_request(
+                handle.local_addr(),
+                b"HEAD /stream HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let header_end = find_bytes(&head_response, b"\r\n\r\n").unwrap();
+            let headers = std::str::from_utf8(&head_response[..header_end]).unwrap();
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(head_response.ends_with(b"\r\n\r\n"));
+            handle.async_stop().unwrap();
         }
 
         // Tests whether custom response headers and cookies are serialized correctly.

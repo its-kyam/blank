@@ -57,7 +57,7 @@ only after all their steps are green.
 - [x] Parse requests using borrowed data over a reusable per-connection buffer while
   preserving public getter signatures.
 - [x] Decode chunked request bodies with framing and size validation.
-- [ ] Add chunked streaming responses through `BlankRes::stream`.
+- [x] Add chunked streaming responses through `BlankRes::stream`.
 - [ ] Add Server-Sent Events.
 - [ ] Add static file serving with MIME types, ETag, conditional requests, dates,
   ranges, and traversal protection.
@@ -185,6 +185,10 @@ only after all their steps are green.
   `Transfer-Encoding`; only `chunked` is supported, while other transfer codings retain
   the existing 501 response. The reader stops at the terminal chunk so pipelined bytes
   remain available for the next request.
+- `BlankRes::stream` accepts an owned synchronous iterator and emits each non-empty
+  item as one chunk after sending headers, avoiding whole-response buffering. Empty
+  items are skipped; `HEAD` sends stream headers without consuming the iterator. Shared
+  iterator state preserves `BlankRes` cloning, so clones advance the same stream.
 - Application state is held as `Arc<dyn Any + Send + Sync>` and cloned into each
   request context; `BlankReq::state<T>()` returns `None` when absent or requested with
   a different concrete type.
