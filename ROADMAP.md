@@ -1,0 +1,162 @@
+# Blank roadmap
+
+The project is being advanced in small, independently validated steps. Continue from
+the first unchecked item at the start of each session. A checked item means its
+implementation, required validation, and commit are complete; milestones are pushed
+only after all their steps are green.
+
+## Session startup
+
+- [x] Read `README.md`, `Cargo.toml`, `RELEASE.md`, `src/lib.rs`, `src/server.rs`,
+  `src/constants.rs`, and `src/tests.rs`.
+- [x] Work on the `dev` branch (it already existed and was checked out).
+
+## Milestone 1: Housekeeping
+
+- [x] Fix the malformed package author entry in `Cargo.toml`.
+- [ ] Correct the README's coroutine claim to describe the blocking listener and
+  bounded OS-thread worker pool.
+- [ ] Convert the repository into a Cargo workspace with `blank-web`,
+  `blank-macros`, `blank-orm`, `blank-redis`, and `blank-tls`; create empty,
+  dependency-free crates and feature declarations in `blank-web`.
+
+## Milestone 2: Routing and handler DX
+
+- [ ] Add method-aware `get`, `post`, `put`, `patch`, `delete`, `head`, and `options`
+  route builders; preserve `route_func` as the any-method fallback. Return 405 with a
+  sorted `Allow` header on method mismatch and support HEAD via GET with no body.
+- [ ] Add a segment trie for static paths, `:param` segments, and `*catch-all`
+  segments, with static > param > catch-all precedence, percent-decoding, request
+  parameter accessors, and clear panic behavior for conflicting registrations.
+- [ ] Store capturing, thread-safe handlers while keeping the `BlankView` function
+  pointer API source-compatible.
+- [ ] Add typed application state through `Blank::state(T)` and `rq.state::<T>()`.
+- [ ] Add global and route-group before/after middleware; run hooks for 404 and 405.
+
+## Milestone 3: Coroutine runtime
+
+- [ ] Add the reactor trait, Linux edge-triggered epoll backend, and timer wheel.
+- [ ] Add a configurable multi-thread executor with local queues, work stealing,
+  spawning, and waking.
+- [ ] Add runtime TCP/UDP sockets, timers, timeout, spawn, join handles, channels,
+  mutex, and semaphore.
+- [ ] Add a bounded `spawn_blocking` pool.
+- [ ] Support asynchronous and synchronous handlers; run synchronous handlers on the
+  executor and document blocking-work guidance.
+- [ ] Add `Blank::serve_rt()` without changing `serve()`.
+- [ ] Add kqueue and Windows reactor backends behind the same trait.
+- [ ] Test concurrency, timeouts, cancellation, wake correctness, and shutdown with
+  in-flight requests; run Miri on feasible non-syscall code.
+- [ ] Update README to describe the implemented runtime accurately.
+
+## Milestone 4: HTTP performance and correctness
+
+- [ ] Add HTTP/1.1 keep-alive, idle timeout, per-connection request cap, and pipelining.
+- [ ] Parse requests using borrowed data over a reusable per-connection buffer while
+  preserving public getter signatures.
+- [ ] Support chunked request bodies and streaming responses.
+- [ ] Add Server-Sent Events.
+- [ ] Add static file serving with MIME types, ETag, conditional requests, dates,
+  ranges, and traversal protection.
+- [ ] Add gzip/deflate response compression behind a feature.
+- [ ] Add graceful shutdown, body/header limits, and slowloris protection.
+- [ ] Add a `ServerConfig` builder for server settings.
+
+## Milestone 5: Sockets
+
+- [ ] Implement runtime WebSockets with RFC 6455 handshake, framing, masking,
+  fragmentation, ping/pong, close codes, and message limits.
+- [ ] Add broadcast rooms/channels for WebSockets.
+- [ ] Add raw TCP and UDP server helpers on the runtime.
+- [ ] Add protocol conformance and focused socket tests.
+
+## Milestone 6: Fast JSON
+
+- [ ] Implement a std-only JSON parser and serializer, borrowed unescaped strings,
+  number handling, escapes, Unicode, and surrogate pairs.
+- [ ] Add ergonomic `Json` values and a `json!` macro.
+- [ ] Add `ToJson`/`FromJson` and derive support in `blank-macros`.
+- [ ] Add optional serde request/response helpers.
+- [ ] Test JSONTestSuite cases, malformed inputs, fuzz-style cases, and benchmarks.
+
+## Milestone 7: Compile-time ORM (SQLite first)
+
+- [ ] Add dialect and driver abstractions in `blank-orm`, SQLite support, and
+  unsupported Postgres/MySQL stubs.
+- [ ] Add `Model` derive metadata, SQL constants, DDL, and row mapping.
+- [ ] Add model-aware query macros with compile-time validation and diagnostics.
+- [ ] Add compile-time relation joins.
+- [ ] Add model and SQL-file migrations with tracking and rollback support.
+- [ ] Add a SQLite driver, blocking-pool integration, connection pool, statement
+  cache, WAL defaults, and rollback-on-drop transactions.
+- [ ] Integrate database pools with application state and requests.
+- [ ] Add SQL snapshots, CRUD, transaction, rollback, and migration tests.
+
+## Milestone 8: Database settings and config
+
+- [ ] Add a std-only config parser, environment overrides, and code builder with
+  precedence code > environment > file > defaults.
+- [ ] Add database, Redis, and server settings.
+- [ ] Add dev, test, and prod profiles.
+- [ ] Validate configuration at startup with clear errors.
+
+## Milestone 9: Redis
+
+- [ ] Add RESP2/RESP3 parsing and serialization plus async client, pooling,
+  pipelining, transactions, pub/sub, typed commands, and raw commands.
+- [ ] Support optional TLS through `blank-tls`.
+- [ ] Add Redis sessions, rate limiter, and response-cache integrations.
+- [ ] Add parser fuzz-style tests and opt-in real-server tests.
+- [ ] Document Redis integration test setup.
+
+## Milestone 10: TLS
+
+- [ ] Add rustls HTTPS support, PEM loading, SNI, ALPN, TLS policy configuration,
+  and certificate hot reload.
+- [ ] Support TLS for WebSockets and Redis.
+- [ ] Add HTTP-to-HTTPS redirects and HSTS middleware.
+- [ ] Add TLS tests using test certificates.
+
+## Milestone 11: Additional features
+
+- [ ] Add typed extractors.
+- [ ] Add validation derives.
+- [ ] Add cookie signing/encryption and memory, SQLite, and Redis sessions.
+- [ ] Add CORS, CSRF, request ID, structured logging, security headers, and rate
+  limiting middleware.
+- [ ] Add streamed multipart uploads.
+- [ ] Add compile-time HTML templates with auto-escaping.
+- [ ] Generate and serve OpenAPI from routes and extractors.
+- [ ] Add Prometheus metrics and health checks.
+- [ ] Add background jobs and cron scheduling.
+- [ ] Add an in-process test client.
+- [ ] Add development hot reload.
+- [ ] Add an HTTP client on the runtime.
+- [ ] Add the `cargo-blank` project/model/migration CLI.
+
+## Milestone 12: Performance proof
+
+- [ ] Add benchmarks for routing, HTTP parsing, JSON, RESP, and SQL generation.
+- [ ] Add a load-test harness and compare threaded/runtime Blank against axum and
+  actix-web; record results and machine details in `BENCHMARKS.md`.
+- [ ] Profile hotspots and commit measured optimizations separately.
+- [ ] Document release-profile tuning, panic-abort, and PGO.
+
+## Milestone 13: Docs and release
+
+- [ ] Rewrite README with verified features, quickstart, feature table, and examples.
+- [ ] Add hello, REST/SQLite, WebSocket, Redis, TLS, and full-app examples.
+- [ ] Add an mdBook for runtime, routing, ORM, config, Redis, TLS, and deployment.
+- [ ] Add v0.3.0 or v1.0.0-alpha release notes and align workspace versions.
+- [ ] Do not open a PR or publish crates; stop with release readiness reported.
+
+## Decisions
+
+- External dependencies are prohibited by the task's explicit workflow rule. Workspace
+  members and feature flags will therefore remain dependency-free; external-crate
+  integrations and features that require them must not be added unless that constraint
+  is explicitly changed.
+- Preserve the current blocking server and existing public API while implementing new
+  capabilities alongside them.
+- Clippy's strict all-target lint flags the existing eight-argument HTTP test helper;
+  keep its existing test call shape and scope the lint allowance to that helper.

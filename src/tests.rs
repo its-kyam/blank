@@ -325,6 +325,7 @@ macro_rules! server_tests {
         }
 
         /// Shared function for running an HTTP test with a selected view.
+        #[allow(clippy::too_many_arguments)]
         fn run_http_test_with_view(
             // TCP port
             port: u16,
