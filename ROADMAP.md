@@ -25,7 +25,7 @@ only after all their steps are green.
 - [x] Add method-aware `get`, `post`, `put`, `patch`, `delete`, `head`, and `options`
   route builders; preserve `route_func` as the any-method fallback. Return 405 with a
   sorted `Allow` header on method mismatch and support HEAD via GET with no body.
-- [ ] Add a segment trie for static paths, `:param` segments, and `*catch-all`
+- [x] Add a segment trie for static paths, `:param` segments, and `*catch-all`
   segments, with static > param > catch-all precedence, percent-decoding, request
   parameter accessors, and clear panic behavior for conflicting registrations.
 - [ ] Store capturing, thread-safe handlers while keeping the `BlankView` function
@@ -166,3 +166,6 @@ only after all their steps are green.
 - Method-specific handlers take precedence over `route_func` fallbacks. `Allow` includes
   implicit HEAD when GET exists and is sorted lexicographically; route counts count
   registered handlers, not unique paths.
+- Catch-all patterns must be terminal and match a remaining slash-separated component.
+  Percent-decoding is applied to captured values only; `+` remains literal in paths,
+  and malformed escapes on a matched parameter route produce 400.

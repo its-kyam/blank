@@ -168,6 +168,7 @@
 
 // mod all files
 pub mod constants;
+mod router;
 pub mod server;
 
 // use compile-only on tests.rs

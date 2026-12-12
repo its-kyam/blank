@@ -104,8 +104,9 @@ use crate::constants::{
     MULTIPART_NAME_PARAMETER, REAL_HTTP_METHODS, SERVER_THREAD_NAME, SERVER_WAKE_TIMEOUT_MS,
     SUPPORTED_HTTP_METHODS, SUPPORTED_HTTP_VERSIONS,
 };
+use crate::router::{RouteMatch, Router};
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::ops::Deref;
@@ -326,11 +327,14 @@ pub struct BlankReq {
     /// or [`BlankReq::is_post`] for the convenience checks provided here.
     method: String,
 
-    /// The origin-form request path used for exact route lookup, without its query
-    /// string. A request target `/users/4?expand=true` therefore stores `/users/4` here.
-    /// The registered route is matched against this path; query parameters are exposed
-    /// separately through [`BlankReq::query`] and its lookup methods.
+    /// The origin-form request path used for trie matching, without its query string.
+    /// A request target `/users/4?expand=true` therefore stores `/users/4` here. The
+    /// matched route's decoded captures are exposed separately through [`BlankReq::param`]
+    /// and [`BlankReq::params`].
     route: String,
+
+    /// Decoded values captured by `:parameter` and `*catch-all` route segments.
+    params: HashMap<String, String>,
 
     /// The HTTP version token from the request line. The parser validates this token
     /// against the supported-version list before constructing the request. It remains
@@ -433,10 +437,9 @@ impl BlankReq {
 
     /// Returns the path used to select the registered view, excluding the query string.
     ///
-    /// Route lookup is an exact string lookup after registration-time normalization
-    /// adds a leading slash when needed. This accessor does not return a full URL and
-    /// does not include `?key=value` parameters. Use [`BlankReq::query`] or
-    /// [`BlankReq::query_value`] to inspect those parameters.
+    /// The returned path is the request path, not the registered route pattern. It
+    /// excludes the query string; use [`BlankReq::query`] or [`BlankReq::query_value`]
+    /// to inspect query parameters.
     ///
     /// # Examples
     ///
@@ -457,6 +460,53 @@ impl BlankReq {
     /// ```
     pub fn route(&self) -> &str {
         &self.route
+    }
+
+    /// Returns the decoded value captured for one named path parameter.
+    ///
+    /// Parameters are populated after a route matches. Values captured by `:name`
+    /// contain one decoded path segment; values captured by `*name` contain the
+    /// remaining decoded path, including any intervening slashes. A plus sign remains
+    /// a plus sign in path values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{BlankReq, BlankRes};
+    /// fn user(request: &BlankReq, response: &mut BlankRes) {
+    ///     response.text(request.param("id").unwrap_or("missing"));
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use blank_web::BlankReq;
+    /// let request = BlankReq::default();
+    /// assert_eq!(request.param("id"), None);
+    /// ```
+    pub fn param(&self, name: &str) -> Option<&str> {
+        self.params.get(name).map(String::as_str)
+    }
+
+    /// Returns all decoded path parameters captured for the matched route.
+    ///
+    /// The map is empty before a route is matched and for routes without parameters.
+    /// Parameter names are those used in the registered `:name` or `*name` segments.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use blank_web::{BlankReq, BlankRes};
+    /// fn show_parameters(request: &BlankReq, response: &mut BlankRes) {
+    ///     response.text(format!("{:?}", request.params()));
+    /// }
+    /// ```
+    ///
+    /// ```
+    /// use blank_web::BlankReq;
+    /// assert!(BlankReq::default().params().is_empty());
+    /// ```
+    pub fn params(&self) -> &HashMap<String, String> {
+        &self.params
     }
 
     /// Returns the HTTP version token accepted by the request parser.
@@ -2234,68 +2284,23 @@ macro_rules! http_return {
     }};
 }
 
-#[derive(Clone, Default)]
-struct RouteSnapshot {
-    routes: HashMap<String, BlankView>,
-    method_routes: HashMap<String, HashMap<String, BlankView>>,
-}
-
-enum RouteMatch {
-    View(BlankView),
-    MethodNotAllowed(Vec<String>),
-    NotFound,
-}
-
-impl RouteSnapshot {
-    fn resolve(&self, path: &str, method: &str) -> RouteMatch {
-        let path_methods = self.method_routes.get(path);
-        let method_view = match (method, path_methods) {
-            (HTTP_METHOD_HEAD, Some(methods)) => methods
-                .get(HTTP_METHOD_HEAD)
-                .or_else(|| methods.get(HTTP_METHOD_GET))
-                .copied(),
-            (_, Some(methods)) => methods.get(method).copied(),
-            (_, None) => None,
-        };
-
-        if let Some(view) = method_view.or_else(|| self.routes.get(path).copied()) {
-            return RouteMatch::View(view);
-        }
-
-        let Some(path_methods) = path_methods else {
-            return RouteMatch::NotFound;
-        };
-        let mut allowed: BTreeSet<String> = path_methods.keys().cloned().collect();
-
-        if allowed.contains(HTTP_METHOD_GET) {
-            allowed.insert(HTTP_METHOD_HEAD.to_string());
-        }
-
-        if allowed.is_empty() {
-            RouteMatch::NotFound
-        } else {
-            RouteMatch::MethodNotAllowed(allowed.into_iter().collect())
-        }
-    }
-}
-
 /// A configurable HTTP server and route registry.
 ///
-/// `Blank` stores the local bind host, TCP port, any-method routes, and method-specific
-/// routes. Route handlers are [`BlankView`] function pointers. It is the main entry point for creating a server:
+/// `Blank` stores the local bind host, TCP port, and a segment-trie route registry.
+/// Route handlers are [`BlankView`] function pointers. It is the main entry point for creating a server:
 /// configure the bind address, register views, and then choose a blocking or
 /// background-thread serving method.
 ///
-/// Routes are matched by exact path and, for method-specific builders, by HTTP method.
-/// Registration ensures that a route begins with `/`, but it does not perform parameter
-/// matching, wildcard matching, trailing-slash rewriting, or query-string matching.
-/// Query strings are parsed separately and are available through [`BlankReq`].
+/// Static path segments, `:parameter` segments, and `*catch-all` segments are supported.
+/// Static segments take precedence over parameters, which take precedence over
+/// catch-all segments. Query strings are parsed separately and are available through
+/// [`BlankReq`].
 /// [`Blank::route_func`] registers an any-method fallback. When method routes exist for a
 /// path, a request with another supported method receives 405 and a sorted `Allow` header.
 /// HEAD uses an explicit HEAD route when present, otherwise the GET route with its body
 /// omitted.
 ///
-/// The listener receives a snapshot of the route map when the server starts. The
+/// The listener receives a snapshot of the router when the server starts. The
 /// serving methods clone the current map into shared server state; later modifications
 /// to the original `Blank` value do not update a running listener. Configure routes
 /// before starting the server.
@@ -2328,7 +2333,6 @@ impl RouteSnapshot {
 ///
 /// For an operating-system-selected port or background execution, use
 /// [`Blank::serve_async`] and retain its [`BlankServer`] handle.
-#[cfg_attr(test, derive(Debug, PartialEq))]
 pub struct Blank {
     /// TCP Port on which the server listens on.
     tcp_port: Port,
@@ -2338,11 +2342,8 @@ pub struct Blank {
     /// localhost is the only available host right now by default.
     host: Host,
 
-    /// Any-method fallback routes and their views.
-    routes: HashMap<String, BlankView>,
-
-    /// Routes keyed by normalized path and HTTP method.
-    method_routes: HashMap<String, HashMap<String, BlankView>>,
+    /// Registered exact, parameter, and catch-all routes.
+    router: Router,
 }
 
 impl Blank {
@@ -2372,8 +2373,7 @@ impl Blank {
         Self {
             tcp_port: DEFAULT_PORT,
             host: LOCALHOST.to_string(),
-            routes: HashMap::new(),
-            method_routes: HashMap::new(),
+            router: Router::default(),
         }
     }
 
@@ -2482,19 +2482,20 @@ impl Blank {
         self.tcp_port
     }
 
-    /// Registers an any-method fallback view for an exact request path.
+    /// Registers an any-method fallback view for a path pattern.
     ///
     /// If `route` does not begin with `/`, a leading slash is added before the entry is
-    /// stored. No other normalization is performed: paths are not made lowercase,
-    /// trailing slashes are not removed, and path parameters or wildcard patterns are
-    /// not interpreted. At request time, the parsed path must match the stored key
-    /// exactly. Query strings are excluded from the route key and can be read from the
-    /// request's query accessors.
+    /// stored. No other normalization is performed: paths are not made lowercase, and
+    /// trailing slashes are not removed. A segment beginning with `:` captures one
+    /// path component, while a final segment beginning with `*` captures the remaining
+    /// path. Static segments take precedence over parameters, which take precedence over
+    /// catch-all segments. Query strings are excluded from the route pattern and can be
+    /// read from the request's query accessors.
     ///
     /// The fallback is used for any method that does not have a method-specific
-    /// registration for the same path. Registering the same normalized path again
-    /// replaces the previous function. The method returns `&mut Self` to allow chained
-    /// registrations. A running server uses the route-map snapshot taken when it started,
+    /// registration for the same path pattern. Registering the same normalized path
+    /// pattern again replaces the previous function. The method returns `&mut Self` to
+    /// allow chained registrations. A running server uses the router snapshot taken when it started,
     /// so register or replace routes before invoking a serving method.
     ///
     /// # Examples
@@ -2516,21 +2517,27 @@ impl Blank {
     /// app.route_func("/health", replacement); // Replaces the existing view.
     /// assert_eq!(app.route_count(), 1);
     /// ```
+    ///
+    /// ```
+    /// use blank_web::{Blank, BlankReq, BlankRes};
+    /// fn user(_: &BlankReq, out: &mut BlankRes) { out.text("user"); }
+    /// let mut app = Blank::new();
+    /// app.route_func("/users/:id", user);
+    /// app.route_func("/static/*path", user);
+    /// assert_eq!(app.route_count(), 2);
+    /// ```
     pub fn route_func(&mut self, route: &str, view: BlankView) -> &mut Self {
-        let route = normalize_route(route);
-        self.routes.insert(route, view);
+        self.router.add_any(&normalize_route(route), view);
         self
     }
 
     fn route_method(&mut self, route: &str, method: &str, view: BlankView) -> &mut Self {
-        self.method_routes
-            .entry(normalize_route(route))
-            .or_default()
-            .insert(method.to_string(), view);
+        self.router
+            .add_method(&normalize_route(route), method, view);
         self
     }
 
-    /// Registers a handler for GET requests to an exact path.
+    /// Registers a handler for GET requests to a path pattern.
     ///
     /// A matching GET route takes precedence over an any-method [`Blank::route_func`]
     /// fallback. A GET route also serves HEAD requests when no explicit HEAD handler
@@ -2549,7 +2556,7 @@ impl Blank {
         self.route_method(route, HTTP_METHOD_GET, view)
     }
 
-    /// Registers a handler for POST requests to an exact path.
+    /// Registers a handler for POST requests to a path pattern.
     ///
     /// A matching POST route takes precedence over an any-method
     /// [`Blank::route_func`] fallback.
@@ -2567,7 +2574,7 @@ impl Blank {
         self.route_method(route, HTTP_METHOD_POST, view)
     }
 
-    /// Registers a handler for PUT requests to an exact path.
+    /// Registers a handler for PUT requests to a path pattern.
     ///
     /// A matching PUT route takes precedence over an any-method
     /// [`Blank::route_func`] fallback.
@@ -2585,7 +2592,7 @@ impl Blank {
         self.route_method(route, HTTP_METHOD_PUT, view)
     }
 
-    /// Registers a handler for PATCH requests to an exact path.
+    /// Registers a handler for PATCH requests to a path pattern.
     ///
     /// A matching PATCH route takes precedence over an any-method
     /// [`Blank::route_func`] fallback.
@@ -2603,7 +2610,7 @@ impl Blank {
         self.route_method(route, HTTP_METHOD_PATCH, view)
     }
 
-    /// Registers a handler for DELETE requests to an exact path.
+    /// Registers a handler for DELETE requests to a path pattern.
     ///
     /// A matching DELETE route takes precedence over an any-method
     /// [`Blank::route_func`] fallback.
@@ -2621,7 +2628,7 @@ impl Blank {
         self.route_method(route, HTTP_METHOD_DELETE, view)
     }
 
-    /// Registers a handler for HEAD requests to an exact path.
+    /// Registers a handler for HEAD requests to a path pattern.
     ///
     /// An explicit HEAD handler takes precedence over the fallback to a GET handler.
     /// Regardless of the selected handler, the serialized response body is omitted.
@@ -2639,7 +2646,7 @@ impl Blank {
         self.route_method(route, HTTP_METHOD_HEAD, view)
     }
 
-    /// Registers a handler for OPTIONS requests to an exact path.
+    /// Registers a handler for OPTIONS requests to a path pattern.
     ///
     /// A matching OPTIONS route takes precedence over an any-method
     /// [`Blank::route_func`] fallback.
@@ -2659,11 +2666,11 @@ impl Blank {
 
     /// Checks whether the normalized route key is present in the registry.
     ///
-    /// The supplied path is passed through the same leading-slash normalization used
-    /// by every route builder, so checking `health` finds a route registered as
-    /// `/health`. Matching is otherwise exact. This method examines the configuration
-    /// held by this `Blank` value; it does not inspect a separately running server's
-    /// already-cloned route snapshot.
+    /// The supplied pattern is passed through the same leading-slash normalization
+    /// used by every route builder, so checking `health` finds a route registered as
+    /// `/health`. Parameter and catch-all names must match their registered pattern.
+    /// This method examines the configuration held by this `Blank` value; it does not
+    /// inspect a separately running server's already-cloned router snapshot.
     ///
     /// # Examples
     ///
@@ -2681,15 +2688,14 @@ impl Blank {
     /// assert!(!app.has_route("/missing"));
     /// ```
     pub fn has_route(&self, route: &str) -> bool {
-        let route = normalize_route(route);
-        self.routes.contains_key(&route) || self.method_routes.contains_key(&route)
+        self.router.has_path(&normalize_route(route))
     }
 
     /// Removes the route associated with the normalized path.
     ///
     /// The same leading-slash normalization used during registration is applied before
-    /// removal. Every method-specific and any-method registration for the path is
-    /// removed. The return value is `true` when at least one entry existed, or `false`
+    /// removal. Every method-specific and any-method registration for the path pattern
+    /// is removed. The return value is `true` when at least one entry existed, or `false`
     /// when no matching entry was present. This affects the configuration in this
     /// `Blank` value; it does not rewrite the route snapshot of a server that has
     /// already started.
@@ -2711,10 +2717,7 @@ impl Blank {
     /// assert!(!app.remove_route("unknown"));
     /// ```
     pub fn remove_route(&mut self, route: &str) -> bool {
-        let route = normalize_route(route);
-        let removed_fallback = self.routes.remove(&route).is_some();
-        let removed_methods = self.method_routes.remove(&route).is_some();
-        removed_fallback || removed_methods
+        self.router.remove_path(&normalize_route(route))
     }
 
     /// Removes every route from this server configuration.
@@ -2742,8 +2745,7 @@ impl Blank {
     /// assert_eq!(app.route_count(), 1);
     /// ```
     pub fn clear_routes(&mut self) -> &mut Self {
-        self.routes.clear();
-        self.method_routes.clear();
+        self.router.clear();
         self
     }
 
@@ -2773,7 +2775,7 @@ impl Blank {
     /// assert_eq!(app.route_count(), 1);
     /// ```
     pub fn route_count(&self) -> usize {
-        self.routes.len() + self.method_routes.values().map(HashMap::len).sum::<usize>()
+        self.router.route_count()
     }
 
     /// Binds the configured address and runs the listener on the current thread.
@@ -2787,7 +2789,7 @@ impl Blank {
     ///
     /// The listener uses blocking operating-system socket operations. It does not busy
     /// poll an idle socket. Each accepted connection is assigned to a bounded worker
-    /// thread, and the route map is cloned when serving begins. This method is useful
+    /// thread, and the router is cloned when serving begins. This method is useful
     /// when the server should own the main thread. Use [`Blank::serve_async`] when the
     /// caller needs the server to run on a background thread and wants a stop handle.
     ///
@@ -2812,10 +2814,7 @@ impl Blank {
         let server = bind_server(&self.host, self.tcp_port)?;
         run_server(
             server,
-            Arc::new(RouteSnapshot {
-                routes: self.routes.clone(),
-                method_routes: self.method_routes.clone(),
-            }),
+            Arc::new(self.router.clone()),
             Arc::new(AtomicBool::new(false)),
         )
     }
@@ -2823,7 +2822,7 @@ impl Blank {
     /// Runs the server with the same blocking behavior as [`Blank::serve_await`].
     ///
     /// `serve` is an alias rather than a separate execution mode. It binds the
-    /// configured host and port, clones the current route map for the listener, and
+    /// configured host and port, clones the current router for the listener, and
     /// blocks the calling thread in the server loop. The result reports the same
     /// `BlankError` failures as `serve_await`.
     ///
@@ -2888,10 +2887,7 @@ impl Blank {
         let address = server.local_addr().map_err(|_| ERROR_BIND_SERVER)?;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
-        let routes = Arc::new(RouteSnapshot {
-            routes: self.routes.clone(),
-            method_routes: self.method_routes.clone(),
-        });
+        let routes = Arc::new(self.router.clone());
 
         let handle = thread::Builder::new()
             .name(SERVER_THREAD_NAME.to_string())
@@ -3142,11 +3138,11 @@ fn loopback_address(address: SocketAddr) -> SocketAddr {
 /// fails, that client is not dispatched and the loop continues. On exit, the listener
 /// joins every worker still recorded in the list before returning its final result.
 ///
-/// The shared route map is immutable while workers use it. The `Arc` lets each worker
+/// The shared router is immutable while workers use it. The `Arc` lets each worker
 /// own a reference without copying the full map for every lookup.
 fn run_server(
     server: TcpListener,
-    routes: Arc<RouteSnapshot>,
+    routes: Arc<Router>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), BlankError> {
     // Keep worker handles so completed workers can be reaped and shutdown is clean.
@@ -3716,6 +3712,7 @@ fn parse_http_request(request: &[u8]) -> Result<ParsedRequest, &'static str> {
         request: BlankReq {
             method: method.to_string(),
             route: path.to_string(),
+            params: HashMap::new(),
             version: version.to_string(),
             headers,
             body,
@@ -3822,7 +3819,7 @@ fn url_decode(input: &[u8]) -> Option<String> {
 /// - `b'0'` maps to `Some(0)` and `b'9'` maps to `Some(9)`.
 /// - `b'a'` and `b'F'` map to `Some(10)` and `Some(15)` respectively.
 /// - `b'G'` and punctuation return `None`.
-fn hex_value(byte: u8) -> Option<u8> {
+pub(crate) fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
@@ -4016,7 +4013,7 @@ fn disposition_parameter_exists(disposition: &str, key: &str) -> bool {
 /// - A parsed request matching `/health` invokes the `/health` view with request and response references.
 /// - A syntactically valid request for an unregistered path receives a 404 response.
 /// - A malformed or oversized request is answered before any view is invoked.
-fn handle_connection(mut client: TcpStream, routes: Arc<RouteSnapshot>) {
+fn handle_connection(mut client: TcpStream, routes: Arc<Router>) {
     // Let the operating system optimize small request/response exchanges.
     let _ = client.set_nodelay(true);
     let _ = client.set_read_timeout(Some(Duration::from_millis(HTTP_REQUEST_TIMEOUT_MS)));
@@ -4046,18 +4043,25 @@ fn handle_connection(mut client: TcpStream, routes: Arc<RouteSnapshot>) {
 
     // Parse the request into Blank's request representation.
     let response = match parse_http_request(&request) {
-        Ok(request) => {
+        Ok(mut request) => {
             // Create an output object for the selected view.
             let mut out = BlankRes::new();
 
             match routes.resolve(&request.request.route, request.request.method()) {
-                RouteMatch::View(view) => view(&request.request, &mut out),
-                RouteMatch::MethodNotAllowed(methods) => {
-                    out.method_not_allowed()
-                        .set_header("Allow", methods.join(", "));
+                Ok(RouteMatch::View { view, params }) => {
+                    request.request.params = params;
+                    view(&request.request, &mut out);
                 }
-                RouteMatch::NotFound => {
+                Ok(RouteMatch::MethodNotAllowed { allowed, params }) => {
+                    request.request.params = params;
+                    out.method_not_allowed()
+                        .set_header("Allow", allowed.join(", "));
+                }
+                Ok(RouteMatch::NotFound) => {
                     out.status(HTTP_NOT_FOUND).text(BODY_NOT_FOUND);
+                }
+                Err(()) => {
+                    out.bad_request();
                 }
             }
 
@@ -4120,7 +4124,7 @@ fn handle_connection(mut client: TcpStream, routes: Arc<RouteSnapshot>) {
 impl From<Port> for Blank {
     /// Converts a port number into a new server configuration.
     ///
-    /// The resulting value uses the default host and an empty route map, just like
+    /// The resulting value uses the default host and an empty router, just like
     /// `Blank::new()` followed by `port(port)`. This is only a configuration
     /// conversion: it does not reserve the port or start a listener. The operating
     /// system checks the address when one of the serving methods is called.
@@ -4132,8 +4136,7 @@ impl From<Port> for Blank {
         Self {
             tcp_port: port,
             host: LOCALHOST.to_string(),
-            routes: HashMap::new(),
-            method_routes: HashMap::new(),
+            router: Router::default(),
         }
     }
 }

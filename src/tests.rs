@@ -139,7 +139,6 @@ macro_rules! server_tests {
         $(,)?
     ) => {
         // imports
-        use std::collections::HashMap;
         use std::io::{Read, Write};
         use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
         use std::thread;
@@ -181,6 +180,15 @@ macro_rules! server_tests {
 
         fn get_head_view(_rq: &BlankReq, out: &mut BlankRes) {
             out.text("get representation");
+        }
+
+        fn path_params_view(rq: &BlankReq, out: &mut BlankRes) {
+            out.text(format!(
+                "id={};path={};count={}",
+                rq.param("id").unwrap_or(""),
+                rq.param("path").unwrap_or(""),
+                rq.params().len()
+            ));
         }
 
         // A route used to test binary response bodies.
@@ -523,32 +531,20 @@ macro_rules! server_tests {
         // Tests whether all constructors of Blank are working.
         #[test]
         fn blank_constructor_test() {
-            // test constructor new
-            assert_eq!(
-                Blank::new(),
-                Blank {
-                    tcp_port: DEFAULT_PORT,
-                    host: LOCALHOST.to_string(),
-                    routes: HashMap::new(),
-                    method_routes: HashMap::new(),
-                }
-            );
+            let server = Blank::new();
+            assert_eq!(server.get_port(), DEFAULT_PORT);
+            assert_eq!(server.get_host(), LOCALHOST);
+            assert_eq!(server.route_count(), 0);
 
-            // test constructor from
-            assert_eq!(
-                Blank::from($some_random_port),
-                Blank {
-                    tcp_port: $some_random_port,
-                    host: LOCALHOST.to_string(),
-                    routes: HashMap::new(),
-                    method_routes: HashMap::new(),
-                }
-            );
+            let converted = Blank::from($some_random_port);
+            assert_eq!(converted.get_port(), $some_random_port);
+            assert_eq!(converted.get_host(), LOCALHOST);
+            assert_eq!(converted.route_count(), 0);
 
-            // test constructor default
-            // should be same as new()
-            // new() is already tested
-            assert_eq!(Blank::default(), Blank::new());
+            let default = Blank::default();
+            assert_eq!(default.get_port(), server.get_port());
+            assert_eq!(default.get_host(), server.get_host());
+            assert_eq!(default.route_count(), server.route_count());
         }
 
         // Tests whether Blank's host and port configuration are working.
@@ -691,6 +687,48 @@ macro_rules! server_tests {
             handle.async_stop().unwrap();
         }
 
+        #[test]
+        fn server_path_parameter_and_wildcard_tests() {
+            let mut server = Blank::new();
+            server
+                .host("127.0.0.1")
+                .port(0)
+                .get("/users/:id", path_params_view)
+                .get("/users/new", test_view)
+                .route_func("/files/*path", path_params_view);
+
+            let handle = server.serve_async().unwrap();
+            let address = handle.local_addr();
+
+            let static_route =
+                send_raw_request(address, b"GET /users/new HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let static_route = String::from_utf8(static_route).unwrap();
+            assert!(static_route.ends_with("Blank test response"));
+
+            let parameter = send_raw_request(
+                address,
+                b"GET /users/a%2Fb+q HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let parameter = String::from_utf8(parameter).unwrap();
+            assert!(parameter.ends_with("id=a/b+q;path=;count=1"));
+
+            let catch_all = send_raw_request(
+                address,
+                b"GET /files/a/b%20c HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let catch_all = String::from_utf8(catch_all).unwrap();
+            assert!(catch_all.ends_with("id=;path=a/b c;count=1"));
+
+            let malformed = send_raw_request(
+                address,
+                b"GET /users/%GG HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            );
+            let malformed = String::from_utf8(malformed).unwrap();
+            assert!(malformed.starts_with("HTTP/1.1 400 Bad Request"));
+
+            handle.async_stop().unwrap();
+        }
+
         // Tests whether BlankReq's default value and every accessor work.
         #[test]
         fn blank_request_default_test() {
@@ -698,6 +736,8 @@ macro_rules! server_tests {
 
             assert_eq!(request.method(), "");
             assert_eq!(request.route(), "");
+            assert_eq!(request.param("id"), None);
+            assert!(request.params().is_empty());
             assert_eq!(request.version(), "");
             assert!(request.headers().is_empty());
             assert_eq!(request.header("host"), None);
