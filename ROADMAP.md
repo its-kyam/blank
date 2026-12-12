@@ -35,7 +35,7 @@ only after all their steps are green.
 
 ## Milestone 3: Coroutine runtime
 
-- [ ] Add the reactor trait, Linux edge-triggered epoll backend, and timer wheel.
+- [x] Add the reactor trait, Linux edge-triggered epoll backend, and timer wheel.
 - [ ] Add a configurable multi-thread executor with local queues, work stealing,
   spawning, and waking.
 - [ ] Add runtime TCP/UDP sockets, timers, timeout, spawn, join handles, channels,
@@ -178,3 +178,6 @@ only after all their steps are green.
 - Middleware before hooks run global-to-group and short-circuit when returning `true`;
   after hooks run group-to-global. Route-group scopes use segment-boundary prefix
   matching, and hooks apply to matching 404/405 requests as well as registered routes.
+- The runtime reactor is currently internal: Linux uses edge-triggered epoll and a
+  1 ms/256-slot timer wheel; other platforms compile with an unsupported-backend
+  factory until their backends land in the later platform step.
